@@ -1,5 +1,5 @@
 ---
-name: otus-developer
+name: developer
 description: Реализация и тесты по проверенному ТЗ Lead
 model: opencode-go/deepseek-v4.1-flash
 thinking: high

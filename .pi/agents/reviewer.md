@@ -1,5 +1,5 @@
 ---
-name: otus-reviewer
+name: reviewer
 description: Независимое ревью спецификации, ТЗ и реализации без изменений файлов
 model: opencode-go/mimo-v2.6-flash
 thinking: high
