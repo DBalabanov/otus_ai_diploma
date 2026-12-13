@@ -1,0 +1,23 @@
+[project]
+name = "rag-search"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+    "fastapi>=0.168,<1",
+    "pydantic>=2.12,<3",
+    "uvicorn>=0.56,<1",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2,<3",
+    "pytest>=9,<10",
+    "ruff>=0.17,<1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff.lint]
+extend-select = ["I", "UP"]

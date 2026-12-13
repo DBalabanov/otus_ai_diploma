@@ -1,2 +1,8 @@
 tmp
 /.pi/subagents/
+/.env
+/logs/
+/.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
