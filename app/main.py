@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import Settings
+from app.generation.client import LLMClient
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_FILE = STATIC_DIR / "index.html"
@@ -14,8 +15,15 @@ INDEX_FILE = STATIC_DIR / "index.html"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.settings = Settings.model_validate(os.environ)
-    yield
+    settings = Settings.model_validate(os.environ)
+    app.state.settings = settings
+    app.state.llm = LLMClient(
+        base_url=str(settings.llm_base_url), model=settings.llm_model
+    )
+    try:
+        yield
+    finally:
+        await app.state.llm.aclose()
 
 
 app = FastAPI(lifespan=lifespan)
