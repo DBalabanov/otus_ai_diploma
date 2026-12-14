@@ -114,3 +114,9 @@
 
 1. Реализуй 003-llm
    - 003-llm: «Реализуй (Recommended)».
+
+## 006 · Загрузка и индексация — 004-indexing
+
+1. Реализуй 004-indexing
+   - 004-indexing: «Реализуй (Recommended)».
+   - Docker: «Запусти OrbStack (Recommended)».
