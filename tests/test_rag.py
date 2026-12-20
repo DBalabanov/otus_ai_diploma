@@ -1,0 +1,1093 @@
+"""Офлайн-проверки поиска, письма, контекста, ответа и журнала 005-simple-rag."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import main
+from app.generation.client import GenerationError
+from app.indexing.build import Fragment
+from app.rag import journal, pipeline
+from app.rag.answer import REFUSAL_TEXT, InvalidAnswerError, format_answer
+from app.rag.journal import serialize_entry, write_entry
+from app.rag.pipeline import (
+    GENERATION_ERROR_TEXT,
+    INVALID_ANSWER_TEXT,
+    TIMEOUT_TEXT,
+    answer_question,
+    prepare_question,
+)
+from app.rag.prompt import (
+    MAX_CONTEXT_BYTES,
+    QUESTION_MAX_BYTES,
+    SYSTEM_PROMPT,
+    build_user_message,
+    select_fragments,
+)
+from app.rag.query import (
+    email_windows,
+    extract_requests,
+    fit_question_texts,
+    select_fallback_question,
+    split_sentences,
+)
+from app.rag.search import FoundFragment, search, token_set
+
+QUESTION = "Где живёт кошка Абсцисса?"
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(monkeypatch, tmp_path):
+    for key in ("LLM_BASE_URL", "LLM_MODEL", "RETRIEVAL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        journal, "JOURNAL_PATH", tmp_path / "logs" / "queries.jsonl"
+    )
+
+
+class FakeLLM:
+    def __init__(self, answer=REFUSAL_TEXT, error=None):
+        self.answer = answer
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+        self.closed = False
+
+    async def generate(self, system: str, user: str) -> str:
+        self.calls.append((system, user))
+        if self.error is not None:
+            raise self.error
+        if callable(self.answer):
+            return self.answer(system, user)
+        return self.answer
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def make_corpus(root: Path, documents: dict[str, str]) -> Path:
+    for name, content in documents.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+@contextmanager
+def running_client(
+    monkeypatch, fake: FakeLLM, corpus_dir: Path | None = None
+):
+    if corpus_dir is not None:
+        monkeypatch.setattr(main, "CORPUS_DIR", corpus_dir)
+    monkeypatch.setattr(main, "LLMClient", lambda **kwargs: fake)
+    with TestClient(main.app) as client:
+        yield client
+
+
+def post_question(
+    client: TestClient,
+    text: str = QUESTION,
+    content_type: str = "text/plain; charset=utf-8",
+):
+    return client.post(
+        "/ask", content=text.encode("utf-8"), headers={"Content-Type": content_type}
+    )
+
+
+def read_journal(path: Path | None = None) -> list[dict]:
+    target = path or journal.JOURNAL_PATH
+    if not target.exists():
+        return []
+    lines = target.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def total_bytes(system: str, user: str) -> int:
+    return len(system.encode("utf-8")) + len(user.encode("utf-8"))
+
+
+# --- Поиск ---
+
+
+def test_search_normalization_distinct_groups_and_numbers():
+    index = [
+        Fragment("a.md", 0, "кот кот кот"),
+        Fragment("b.md", 0, "Кот и Ёжик"),
+        Fragment("c.md", 0, "котик"),
+        Fragment("d.md", 0, "кот-ёжик_пёс"),
+        Fragment("e.md", 0, "Цена 20-000, код 7_9"),
+        Fragment("уникальное/слово.md", 0, "совсем другой текст"),
+    ]
+
+    found = search(index, ["КОТ ЕЖИК"])
+
+    assert [(item.file, item.score) for item in found] == [
+        ("b.md", 2),
+        ("d.md", 2),
+        ("a.md", 1),
+    ]
+    assert all(item.context_id is None for item in found)
+
+    numbers = search(index, ["20 000 7 9"])
+    assert [(item.file, item.score) for item in numbers] == [("e.md", 4)]
+
+    path_query = search(index, ["уникальное слово"])
+    assert path_query == []
+
+
+def test_search_multiple_queries_max_merge_and_index_ties():
+    index = [
+        Fragment("a.md", 0, "альфа"),
+        Fragment("a.md", 0, "альфа"),  # тот же (file, start) объединяется
+        Fragment("b.md", 0, "бета гамма"),
+        Fragment("c.md", 0, "альфа бета"),
+        Fragment("d.md", 0, "дельта"),
+    ]
+
+    found = search(index, ["альфа", "бета гамма", "!!?"])
+
+    assert [(item.file, item.start, item.score) for item in found] == [
+        ("b.md", 0, 2),
+        ("a.md", 0, 1),
+        ("c.md", 0, 1),
+    ], "Максимум по запросам, объединение и порядок индекса при равенстве"
+
+
+def test_search_does_not_score_occurrences_or_partial_words():
+    index = [
+        Fragment("many.md", 0, "слово слово слово слово"),
+        Fragment("one.md", 0, "слово"),
+        Fragment("part.md", 0, "словоформа"),
+    ]
+
+    found = search(index, ["слово"])
+
+    assert [(item.file, item.score) for item in found] == [
+        ("many.md", 1),
+        ("one.md", 1),
+    ], "Повторы не повышают оценку, часть слова не совпадает"
+
+
+# --- Короткий вопрос и письмо ---
+
+
+def test_short_question_boundary_2048_bytes_with_cyrillic():
+    text = "я" * 1024
+    assert len(text.encode("utf-8")) == 2048
+    index = [Fragment("doc.md", 0, text)]
+
+    prepared = prepare_question(text, index)
+
+    assert prepared.queries == [text]
+    assert prepared.user_message is not None
+    assert text in prepared.user_message
+    assert total_bytes(SYSTEM_PROMPT, prepared.user_message) <= MAX_CONTEXT_BYTES
+    assert [fragment.context_id for fragment in prepared.found] == [1]
+
+
+def test_2049_bytes_goes_to_email_path():
+    text = "a" * 2049
+    assert len(text.encode("utf-8")) == 2049
+    index = [Fragment("doc.md", 0, "a" * 1600)]
+
+    prepared = prepare_question(text, index)
+
+    assert prepared.queries == email_windows(text)
+    assert len(prepared.queries) > 1
+    assert prepared.queries != [text]
+    assert prepared.user_message is not None
+    assert total_bytes(SYSTEM_PROMPT, prepared.user_message) <= MAX_CONTEXT_BYTES
+
+
+def build_long_email(prefix: str, question: str, suffix: str) -> str:
+    text = f"{prefix} {question} {suffix}".strip()
+    assert len(text.encode("utf-8")) > 2048
+    return text
+
+
+@pytest.mark.parametrize("position", ["start", "middle", "end", "boundary"])
+def test_long_email_question_in_four_positions_reaches_search_and_model(position):
+    parts = ["Пустое предложение без нужных слов." for _ in range(60)]
+    filler = " ".join(parts)
+    if position == "start":
+        email = build_long_email("", QUESTION, filler)
+    elif position == "end":
+        email = build_long_email(filler, QUESTION, "")
+    elif position == "middle":
+        email = build_long_email(" ".join(parts[:30]), QUESTION, " ".join(parts[30:]))
+    else:
+        prefix = "а" * 1590 + "."
+        email = build_long_email(prefix, QUESTION, filler)
+    index = [
+        Fragment(
+            "doc.md",
+            0,
+            "Кошка Абсцисса живёт в обсерватории Касательная на высоте 2870 плинтов.",
+        )
+    ]
+
+    prepared = prepare_question(email, index)
+
+    assert prepared.queries.count(QUESTION) == 1, "Вопрос целиком и без дублей"
+    assert prepared.queries == [QUESTION]
+    assert prepared.user_message is not None
+    assert QUESTION in prepared.user_message
+    assert total_bytes(SYSTEM_PROMPT, prepared.user_message) <= MAX_CONTEXT_BYTES
+
+
+def test_requests_whole_words_and_case_insensitive():
+    filler = "Нейтральное предложение для объёма письма. " * 60
+    email = (
+        filler
+        + "\nРасскажите о погоде."
+        + "\nСКАЖИТЕ, где кошка."
+        + "\nПрошу указать высоту."
+        + "\nПодскажите название обсерватории."
+        + "\nУточните дату."
+        + "\nНазовите автора."
+        + "\n"
+        + filler
+    )
+    requests = extract_requests(split_sentences(email))
+
+    assert "Расскажите о погоде." not in requests
+    assert "СКАЖИТЕ, где кошка." in requests
+    assert "Прошу указать высоту." in requests
+    assert "Подскажите название обсерватории." in requests
+    assert "Уточните дату." in requests
+    assert "Назовите автора." in requests
+    assert len(requests) == 5
+
+
+def test_multiple_requests_are_searched_and_kept_in_order():
+    filler = "Нейтральное предложение для объёма письма. " * 60
+    first = "Прошу найти кошку."
+    second = "Назовите высоту обсерватории."
+    email = filler + first + " " + second + filler
+    index = [
+        Fragment("cat.md", 0, "кошку найти Абсцисса"),
+        Fragment("height.md", 0, "высоту обсерватории 2870 плинтов"),
+    ]
+
+    prepared = prepare_question(email, index)
+
+    assert prepared.queries == [first, second]
+    assert prepared.user_message is not None
+    assert prepared.user_message.index(first) < prepared.user_message.index(second)
+    assert total_bytes(SYSTEM_PROMPT, prepared.user_message) <= MAX_CONTEXT_BYTES
+    assert [fragment.file for fragment in prepared.found] == [
+        "cat.md",
+        "height.md",
+    ]
+
+
+def test_repeated_question_sentence_is_not_duplicated():
+    filler = "Нейтральное предложение для объёма письма. " * 60
+    email = filler + QUESTION + " " + filler + " " + QUESTION + " " + filler
+
+    prepared = prepare_question(email, [Fragment("doc.md", 0, "кошка Абсцисса")])
+
+    assert prepared.queries == [QUESTION]
+    assert prepared.user_message is not None
+    assert prepared.user_message.count(QUESTION) == 1
+
+
+def test_fallback_without_request_searches_all_windows_and_selects_sentences():
+    sentences = [
+        "Красный блокнот лежит на столе.",
+        "Синий блокнот лежит в шкафу.",
+    ]
+    filler = [
+        f"Нейтральное предложение номер {number} про погоду и природу." for number in range(60)
+    ]
+    email = "\n".join([filler[0], sentences[0], *filler[1:30], sentences[1], *filler[30:]])
+    email += "\n" + sentences[0]  # повтор одинакового предложения
+    assert len(email.encode("utf-8")) > 2048
+    index = [
+        Fragment("notes.md", 0, "красный блокнот лежит на столе"),
+        Fragment("other.md", 0, "синий шкафу"),
+    ]
+
+    prepared = prepare_question(email, index)
+
+    assert prepared.queries == email_windows(email)
+    assert len(prepared.queries) > 1, "Поиск охватывает все окна"
+    assert not any("?" in query for query in prepared.queries)
+    assert prepared.user_message is not None
+    question_text = prepared.user_message.split("Вопрос:\n", 1)[1].split(
+        "\n\nФрагменты:\n", 1
+    )[0]
+    assert sentences[0] in question_text
+    assert sentences[1] in question_text
+    assert question_text.count(sentences[0]) == 1
+    assert question_text.index(sentences[0]) < question_text.index(sentences[1])
+    assert len(question_text.encode("utf-8")) <= QUESTION_MAX_BYTES
+    assert total_bytes(SYSTEM_PROMPT, prepared.user_message) <= MAX_CONTEXT_BYTES
+    assert [fragment.file for fragment in prepared.found] == [
+        "notes.md",
+        "other.md",
+    ]
+    assert prepared.found[0].context_id == 1
+    assert prepared.found[1].context_id == 2
+
+
+def test_fallback_reserves_2048_bytes_for_question_in_context():
+    many = [
+        FoundFragment(f"f{index}.md", 0, "я" * 1000, 10 - index)
+        for index in range(10)
+    ]
+    selected = select_fragments(
+        many, reserve_question_bytes=QUESTION_MAX_BYTES
+    )
+    base = (
+        len(SYSTEM_PROMPT.encode())
+        + len("Вопрос:\n".encode())
+        + QUESTION_MAX_BYTES
+        + len("\n\nФрагменты:\n".encode())
+    )
+    used = (
+        base
+        + sum(
+            len(f"[{number}] {fragment.text}".encode())
+            for number, fragment in enumerate(selected, 1)
+        )
+        + max(0, len(selected) - 1) * len(b"\n\n")
+    )
+    assert used <= MAX_CONTEXT_BYTES
+    assert len(selected) < len(many), "Часть бюджета заранее зарезервирована"
+    assert [fragment.context_id for fragment in selected] == list(
+        range(1, len(selected) + 1)
+    )
+
+
+def test_fallback_question_skips_non_fitting_and_keeps_original_order():
+    # Предложения длиннее и короче, с разными оценками совпадения.
+    high = "Обсерватория Касательная высота."
+    other = "Совсем посторонний текст про погоду."
+    long_text = "Обсерватория " + "я" * 700 + "."
+    text = f"{long_text}\n{other}\n{high}\n{other}"
+    question = select_fallback_question(
+        text, "обсерватория касательная высота", budget=200
+    )
+    assert question
+    assert len(question.encode("utf-8")) <= 200
+    assert high in question
+    assert other in question
+    assert question.index(other) < question.index(high), "Исходный порядок сохранён"
+
+
+def test_super_long_single_sentence_still_gives_model_question():
+    long_line = "обсерватория" + "а" * 3000
+    assert len(long_line.encode("utf-8")) > QUESTION_MAX_BYTES
+    question = select_fallback_question(long_line, "обсерватория")
+    assert question
+    assert len(question.encode("utf-8")) <= QUESTION_MAX_BYTES
+    assert question.encode("utf-8").decode("utf-8") == question
+
+    alone = fit_question_texts([long_line])
+    assert alone
+    assert len(alone.encode("utf-8")) <= QUESTION_MAX_BYTES
+    assert "обсерватория" in alone
+
+    with_short = fit_question_texts([long_line, "короткий вопрос"])
+    assert with_short == "короткий вопрос"
+
+
+# --- Бюджет контекста и нумерация ---
+
+
+def question_base_bytes(question: str) -> int:
+    return len(SYSTEM_PROMPT.encode("utf-8")) + len(
+        build_user_message(question, []).encode("utf-8")
+    )
+
+
+def test_fifth_fragment_skipped_sixth_kept_and_all_six_fit():
+    question = "вопрос"
+    base = question_base_bytes(question)
+    separator_and_label = len(b"\n\n[1] ")
+    first_four = [
+        FoundFragment(f"f{index}.md", 0, "x" * 1000, 10 - index)
+        for index in range(4)
+    ]
+    used_after_four = base + 4 * 1000 + 3 * 2 + sum(
+        len(f"[{number}] ".encode()) for number in range(1, 5)
+    )
+    remaining = MAX_CONTEXT_BYTES - used_after_four
+    assert remaining > 0
+    fifth_length = remaining  # точно не поместится с меткой и разделителем
+    fifth = FoundFragment("f4.md", 0, "z" * fifth_length, 5)
+    sixth = FoundFragment("f5.md", 0, "y" * 10, 4)
+    fragments = [*first_four, fifth, sixth]
+    assert separator_and_label > 0
+
+    selected = select_fragments(fragments, question=question)
+
+    assert [fragment.file for fragment in selected] == [
+        "f0.md",
+        "f1.md",
+        "f2.md",
+        "f3.md",
+        "f5.md",
+    ]
+    assert [fragment.context_id for fragment in fragments] == [
+        1,
+        2,
+        3,
+        4,
+        None,
+        5,
+    ]
+    assert fifth.context_id is None
+    assert sixth.context_id == 5
+    message = build_user_message(question, selected)
+    assert "z" * 10 not in message
+    assert "y" * 10 in message
+    assert total_bytes(SYSTEM_PROMPT, message) <= MAX_CONTEXT_BYTES
+
+    all_six = [
+        FoundFragment(f"g{index}.md", 0, f"фрагмент {index}", 6 - index)
+        for index in range(6)
+    ]
+    selected_all = select_fragments(all_six, question=question)
+    assert len(selected_all) == 6
+    assert [fragment.context_id for fragment in selected_all] == [1, 2, 3, 4, 5, 6]
+
+
+def test_context_budget_with_cyrillic_and_max_question():
+    question = "я " * 682 + "я"
+    assert len(question.encode("utf-8")) == 2048
+    index = [
+        Fragment(f"f{number}.md", 0, "я " + "ж" * 999) for number in range(10)
+    ]
+
+    prepared = prepare_question(question, index)
+
+    assert prepared.user_message is not None
+    assert len(SYSTEM_PROMPT.encode("utf-8")) + len(
+        prepared.user_message.encode("utf-8")
+    ) <= MAX_CONTEXT_BYTES
+    selected = [fragment for fragment in prepared.found if fragment.context_id]
+    assert selected
+    assert len(selected) < len(prepared.found), "Не все фрагменты помещаются"
+    assert [fragment.context_id for fragment in selected] == list(
+        range(1, len(selected) + 1)
+    )
+
+
+# --- Проверка ответа ---
+
+
+def context_fragments() -> list[FoundFragment]:
+    return [
+        FoundFragment("a.md", 0, "первый", 3, 1),
+        FoundFragment("a.md", 1000, "второй", 2, 2),
+        FoundFragment("b.md", 0, "третий", 2, 3),
+    ]
+
+
+def test_answer_with_several_files_keeps_first_mention_order():
+    result = format_answer(
+        "Ответ по документам.\nИсточники: [3] [1] [1] [2]", context_fragments()
+    )
+
+    assert result == (
+        "Ответ по документам.\n\nИсточники:\nb.md\na.md"
+    )
+
+
+def test_answer_refusal_variants_without_sources():
+    assert format_answer(REFUSAL_TEXT, context_fragments()) == REFUSAL_TEXT
+    assert (
+        format_answer(f"{REFUSAL_TEXT}\nИсточники: [1] [2]", context_fragments())
+        == REFUSAL_TEXT
+    )
+    assert format_answer(f"  {REFUSAL_TEXT}\n\n", context_fragments()) == REFUSAL_TEXT
+
+
+INVALID_MODEL_ANSWERS = [
+    pytest.param("", id="empty"),
+    pytest.param("   ", id="blank"),
+    pytest.param("Ответ без источников", id="missing-sources"),
+    pytest.param("Ответ\nИсточники: [0]", id="zero"),
+    pytest.param("Ответ\nИсточники: [01]", id="leading-zero"),
+    pytest.param("Ответ\nИсточники: [1] мусор", id="garbage"),
+    pytest.param("Ответ\nИсточники: [1] [9]", id="unknown-alongside-known"),
+    pytest.param("Ответ\nИсточники:[1]", id="no-space-after-colon"),
+    pytest.param("Ответ\nИсточники:\t[1]", id="tab"),
+    pytest.param("Ответ\nИсточники: [1][2]", id="no-space-between"),
+    pytest.param("Ответ\nИсточники: [1, 2]", id="comma"),
+    pytest.param("Источники: [1]", id="empty-body"),
+    pytest.param("Ответ\nИсточники: [1]\nИсточники: [2]", id="several-source-lines"),
+    pytest.param("Ответ\n источники: [1]", id="lowercase-title"),
+    pytest.param("Ответ\n Источники: [1]", id="indented-title"),
+    pytest.param(f"{REFUSAL_TEXT}\nИсточники: [9]", id="refusal-unknown-ref"),
+    pytest.param(f"{REFUSAL_TEXT}\nИсточники: [1] мусор", id="refusal-bad-ref"),
+]
+
+
+@pytest.mark.parametrize("answer", INVALID_MODEL_ANSWERS)
+def test_invalid_model_answers_are_rejected(answer):
+    with pytest.raises(InvalidAnswerError):
+        format_answer(answer, context_fragments())
+
+
+# --- HTTP /ask и журнал ---
+
+
+def test_endpoint_short_question_success_and_journal(monkeypatch, tmp_path):
+    fragment_text = (
+        "Кошка Абсцисса живёт в обсерватории Касательная на высоте 2870 плинтов."
+    )
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": fragment_text})
+    fake = FakeLLM("Высота 2870 плинтов.\nИсточники: [1]")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, f"  {QUESTION}  ")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/plain; charset=utf-8"
+    assert response.text == (
+        "Высота 2870 плинтов.\n\nИсточники:\nguide.md"
+    )
+    assert len(fake.calls) == 1
+    system, user = fake.calls[0]
+    assert system == SYSTEM_PROMPT
+    assert "Источники: [1] [3]" in system
+    assert REFUSAL_TEXT in system
+    assert QUESTION in user
+    assert fragment_text in user
+    assert total_bytes(system, user) <= MAX_CONTEXT_BYTES
+    assert user.index("Вопрос:") < user.index("Фрагменты:") < user.index("[1]")
+
+    entries = read_journal()
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["question"] == f"  {QUESTION}  "
+    assert entry["queries"] == [QUESTION]
+    assert entry["answer"] == response.text
+    assert len(entry["found"]) == 1
+    found = entry["found"][0]
+    assert found == {
+        "file": "guide.md",
+        "start": 0,
+        "text": fragment_text,
+        "score": found["score"],
+        "context_id": 1,
+    }
+    assert found["score"] > 0
+    lines = journal.JOURNAL_PATH.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+
+
+def test_endpoint_reference_order_and_no_duplicate_paths(monkeypatch, tmp_path):
+    corpus = make_corpus(
+        tmp_path / "docs",
+        {
+            "a.md": "кошка Абсцисса живёт здесь",
+            "b.md": "высота обсерватории 2870 плинтов",
+        },
+    )
+    fake = FakeLLM("Ответ.\nИсточники: [2] [1] [2]")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "кошка Абсцисса высота")
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nb.md\na.md"
+    entry = read_journal()[0]
+    assert [(item["file"], item["context_id"]) for item in entry["found"]] == [
+        ("a.md", 1),
+        ("b.md", 2),
+    ]
+
+
+def test_endpoint_no_match_returns_refusal_without_model_and_logs(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "совсем другой текст"})
+    fake = FakeLLM("Этот ответ не должен использоваться")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "несуществующие слова")
+
+    assert response.status_code == 200
+    assert response.text == REFUSAL_TEXT
+    assert fake.calls == []
+    entry = read_journal()[0]
+    assert entry["question"] == "несуществующие слова"
+    assert entry["queries"] == ["несуществующие слова"]
+    assert entry["found"] == []
+    assert entry["answer"] == REFUSAL_TEXT
+
+
+def test_endpoint_punctuation_only_question_is_valid_refusal(monkeypatch, tmp_path):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "текст"})
+    fake = FakeLLM("не должен вызываться")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "!!! ??? ...")
+
+    assert response.status_code == 200
+    assert response.text == REFUSAL_TEXT
+    assert fake.calls == []
+    assert read_journal()[0]["answer"] == REFUSAL_TEXT
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/json",
+        "text/html",
+        "text/plain; charset=windows-1251",
+        "text/plain; charset=utf-16",
+        "text/plain; charset=",
+    ],
+)
+def test_endpoint_unsupported_media_type_is_415(
+    monkeypatch, tmp_path, content_type
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка"})
+    fake = FakeLLM("ответ")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, QUESTION, content_type=content_type)
+
+    assert response.status_code == 415
+    assert response.headers["content-type"] == "text/plain; charset=utf-8"
+    assert response.text
+    assert fake.calls == []
+    assert read_journal() == []
+
+
+def test_endpoint_missing_content_type_is_415_and_invalid_body_400(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка"})
+    fake = FakeLLM("ответ")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        missing = client.post("/ask", content=QUESTION.encode("utf-8"))
+        wrong_bytes = client.post(
+            "/ask",
+            content=b"\xff\xfe",
+            headers={"Content-Type": "text/plain; charset=utf-8"},
+        )
+        blank = client.post(
+            "/ask",
+            content=b"  \n\t ",
+            headers={"Content-Type": "text/plain"},
+        )
+
+    assert missing.status_code == 415
+    assert wrong_bytes.status_code == 400
+    assert blank.status_code == 400
+    for response in (missing, wrong_bytes, blank):
+        assert response.headers["content-type"] == "text/plain; charset=utf-8"
+        assert response.text
+    assert fake.calls == []
+    assert read_journal() == []
+
+
+def test_endpoint_content_type_case_insensitive_and_json_as_plain_text(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка Абсцисса"})
+    fake = FakeLLM(REFUSAL_TEXT)
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        ok = post_question(client, QUESTION, content_type="Text/Plain; Charset=UTF-8")
+        no_charset = post_question(
+            client, '{"question": "кошка"}', content_type="TEXT/PLAIN"
+        )
+
+    assert ok.status_code == 200
+    assert no_charset.status_code == 200
+    assert len(fake.calls) == 2, "JSON с text/plain — обычный текст, а не 400"
+    entries = read_journal()
+    assert len(entries) == 2
+    assert entries[0]["question"] == QUESTION
+    assert entries[1]["question"] == '{"question": "кошка"}'
+
+
+def test_endpoint_generation_error_is_502_and_journal_has_context(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(
+        tmp_path / "docs", {"guide.md": "кошка Абсцисса живёт здесь"}
+    )
+    fake = FakeLLM(error=GenerationError("секретная причина 127.0.0.1"))
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "кошка Абсцисса")
+
+    assert response.status_code == 502
+    assert response.text == GENERATION_ERROR_TEXT
+    assert "секретная" not in response.text
+    assert "127.0.0.1" not in response.text
+    assert len(fake.calls) == 1
+    entry = read_journal()[0]
+    assert entry["question"] == "кошка Абсцисса"
+    assert entry["queries"] == ["кошка Абсцисса"]
+    assert entry["answer"] == GENERATION_ERROR_TEXT
+    assert entry["found"][0]["context_id"] == 1
+    assert entry["found"][0]["file"] == "guide.md"
+
+
+@pytest.mark.parametrize(
+    "bad_answer",
+    [
+        "Ответ без строки источников",
+        "Ответ\nИсточники: [9]",
+        "Ответ\nИсточники: [1] [9]",
+        "Источники: [1]",
+    ],
+)
+def test_endpoint_invalid_model_answer_is_502_without_leaking_text(
+    monkeypatch, tmp_path, bad_answer
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка Абсцисса"})
+    fake = FakeLLM(bad_answer)
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "кошка")
+
+    assert response.status_code == 502
+    assert response.text == INVALID_ANSWER_TEXT
+    assert "Ответ" not in response.text
+    assert "Источники" not in response.text
+    entry = read_journal()[0]
+    assert entry["answer"] == INVALID_ANSWER_TEXT
+    assert entry["found"][0]["context_id"] == 1
+
+
+def test_endpoint_too_many_digits_in_sources_is_502_without_leaking_text(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка Абсцисса"})
+    number = "1" + "1" * 4999
+    fake = FakeLLM(f"Секретный ответ\nИсточники: [{number}]")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "кошка")
+
+    assert response.status_code == 502
+    assert response.text == INVALID_ANSWER_TEXT
+    assert "Секретный" not in response.text
+    entry = read_journal()[0]
+    assert entry["question"] == "кошка"
+    assert entry["answer"] == INVALID_ANSWER_TEXT
+    assert entry["found"][0]["context_id"] == 1
+
+
+def test_endpoint_total_timeout_is_504_and_logged(monkeypatch, tmp_path):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка Абсцисса"})
+
+    class SlowLLM(FakeLLM):
+        async def generate(self, system: str, user: str) -> str:
+            self.calls.append((system, user))
+            await asyncio.sleep(30)
+            return "не дождёмся"
+
+    fake = SlowLLM()
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.05)
+
+    started = time.monotonic()
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "кошка")
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 504
+    assert response.text == TIMEOUT_TEXT
+    assert elapsed < 3, "Общий лимит не ждёт 300 секунд"
+    assert len(fake.calls) == 1
+    entry = read_journal()[0]
+    assert entry["answer"] == TIMEOUT_TEXT
+    assert entry["found"][0]["context_id"] == 1
+
+
+def test_endpoint_timeout_during_preparation_is_504_and_logged(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка Абсцисса"})
+    fake = FakeLLM("ответ")
+    original_prepare = pipeline.prepare_question
+
+    def slow_prepare(text, index):
+        time.sleep(0.01)
+        return original_prepare(text, index)
+
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.001)
+    monkeypatch.setattr(pipeline, "prepare_question", slow_prepare)
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "совсем другое")
+
+    assert response.status_code == 504
+    assert response.text == TIMEOUT_TEXT
+    assert fake.calls == []
+    entry = read_journal()[0]
+    assert entry["question"] == "совсем другое"
+    assert entry["queries"] == ["совсем другое"]
+    assert entry["found"] == []
+    assert entry["answer"] == TIMEOUT_TEXT
+
+
+def test_timeout_does_not_affect_concurrent_request(monkeypatch, tmp_path):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка Абсцисса"})
+    fake = FakeLLM("Ответ\nИсточники: [1]")
+    original_prepare = pipeline.prepare_question
+    normal_timeout = pipeline.PROCESSING_TIMEOUT_SECONDS
+    slow_started = threading.Event()
+
+    def selective_prepare(text, index):
+        if "медленный" in text:
+            slow_started.set()
+            time.sleep(0.05)
+        return original_prepare(text, index)
+
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.001)
+    monkeypatch.setattr(pipeline, "prepare_question", selective_prepare)
+
+    with (
+        running_client(monkeypatch, fake, corpus) as client,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        slow = pool.submit(post_question, client, "медленный вопрос")
+        assert slow_started.wait(2)
+        monkeypatch.setattr(
+            pipeline, "PROCESSING_TIMEOUT_SECONDS", normal_timeout
+        )
+        healthy = pool.submit(post_question, client, "кошка")
+        slow_response = slow.result()
+        healthy_response = healthy.result()
+
+    assert slow_response.status_code == 504
+    assert slow_response.text == TIMEOUT_TEXT
+    assert healthy_response.status_code == 200
+    assert healthy_response.text == "Ответ\n\nИсточники:\nguide.md"
+    entries = read_journal()
+    assert [entry["question"] for entry in entries] == [
+        "медленный вопрос",
+        "кошка",
+    ]
+    assert entries[0]["answer"] == TIMEOUT_TEXT
+    assert entries[1]["answer"] == "Ответ\n\nИсточники:\nguide.md"
+
+
+def test_endpoint_journal_write_error_is_500(monkeypatch, tmp_path):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка Абсцисса"})
+    fake = FakeLLM("Ответ\nИсточники: [1]")
+
+    def broken_write(*args, **kwargs):
+        raise OSError("диск недоступен")
+
+    monkeypatch.setattr(journal, "write_entry", broken_write)
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "кошка")
+
+    assert response.status_code == 500
+    assert response.text
+    assert "Ответ" not in response.text
+    assert "диск" not in response.text
+
+
+def test_journal_appends_preserves_lines_and_escapes_line_separators(tmp_path):
+    path = tmp_path / "logs" / "queries.jsonl"
+    entry = {
+        "question": "строка\nс переводом\u2028и\u2029разделителями\u0085",
+        "queries": ["a\nb"],
+        "found": [],
+        "answer": "ответ\r\nвторая строка",
+    }
+
+    line = serialize_entry(entry)
+    assert len(line.splitlines()) == 1
+    assert json.loads(line) == entry
+
+    write_entry({"question": "первый", "queries": [], "found": [], "answer": "1"}, path)
+    write_entry({"question": "второй", "queries": [], "found": [], "answer": "2"}, path)
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert [json.loads(item)["question"] for item in lines] == ["первый", "второй"]
+
+
+def test_journal_concurrent_writes_are_not_mixed(tmp_path):
+    path = tmp_path / "logs" / "queries.jsonl"
+    entries = [
+        {"question": f"вопрос {index}", "queries": [], "found": [], "answer": "ok"}
+        for index in range(40)
+    ]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda entry: write_entry(entry, path), entries))
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == len(entries)
+    decoded = [json.loads(line) for line in lines]
+    assert {item["question"] for item in decoded} == {
+        entry["question"] for entry in entries
+    }
+
+
+def test_journal_entry_found_matches_model_context_ids(monkeypatch, tmp_path):
+    corpus = make_corpus(
+        tmp_path / "docs",
+        {
+            "one.md": "альфа общий",
+            "two.md": "бета общий",
+            "three.md": "гамма общий",
+        },
+    )
+    fake = FakeLLM("Ответ\nИсточники: [1] [2]")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "общий")
+
+    assert response.status_code == 200
+    entry = read_journal()[0]
+    context_ids = {
+        item["file"]: item["context_id"] for item in entry["found"]
+    }
+    assert all(value is not None for value in context_ids.values())
+    system, user = fake.calls[0]
+    for number in context_ids.values():
+        assert f"[{number}] " in user
+    assert total_bytes(system, user) <= MAX_CONTEXT_BYTES
+
+
+def test_temporary_corpus_edit_restart_and_delete_change_result(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(
+        tmp_path / "docs",
+        {"guide.md": "старый факт альфа", "keep.md": "постоянный документ"},
+    )
+
+    def answer(system: str, user: str) -> str:
+        if "новый факт" in user:
+            return "Новый ответ\nИсточники: [1]"
+        return "Старый ответ\nИсточники: [1]"
+
+    first = FakeLLM(answer)
+    with running_client(monkeypatch, first, corpus) as client:
+        response = post_question(client, "факт альфа")
+    assert response.status_code == 200
+    assert response.text.startswith("Старый ответ")
+    assert "старый факт альфа" in read_journal()[-1]["found"][0]["text"]
+
+    (corpus / "guide.md").write_text("новый факт бета", encoding="utf-8")
+    second = FakeLLM(answer)
+    with running_client(monkeypatch, second, corpus) as client:
+        response = post_question(client, "факт бета")
+    assert response.status_code == 200
+    assert response.text.startswith("Новый ответ")
+    assert "новый факт бета" in read_journal()[-1]["found"][0]["text"]
+
+    (corpus / "guide.md").unlink()
+    third = FakeLLM("не должен вызываться")
+    with running_client(monkeypatch, third, corpus) as client:
+        response = post_question(client, "старый факт альфа")
+    assert response.status_code == 200
+    assert response.text == REFUSAL_TEXT
+    assert third.calls == []
+    last = read_journal()[-1]
+    assert last["found"] == []
+    assert "старый факт" not in json.dumps(last["found"], ensure_ascii=False)
+
+
+def test_endpoint_sequential_requests_append_separate_lines(monkeypatch, tmp_path):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка Абсцисса"})
+    fake = FakeLLM("Ответ\nИсточники: [1]")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        first = post_question(client, "кошка")
+        second = post_question(client, "Абсцисса")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    entries = read_journal()
+    assert [entry["question"] for entry in entries] == ["кошка", "Абсцисса"]
+    assert all(entry["answer"] == "Ответ\n\nИсточники:\nguide.md" for entry in entries)
+
+
+def test_concurrent_requests_keep_found_context_and_journal_separate(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(
+        tmp_path / "docs",
+        {"a.md": "альфа общий", "b.md": "бета общий"},
+    )
+
+    def answer(system: str, user: str) -> str:
+        if "альфа" in user:
+            return "Ответ альфа\nИсточники: [1]"
+        return "Ответ бета\nИсточники: [1]"
+
+    fake = FakeLLM(answer)
+    questions = ["альфа", "бета"] * 5
+    with (
+        running_client(monkeypatch, fake, corpus) as client,
+        ThreadPoolExecutor(max_workers=4) as pool,
+    ):
+        responses = list(
+            pool.map(
+                lambda question: post_question(client, question), questions
+            )
+        )
+
+    assert all(response.status_code == 200 for response in responses)
+    entries = read_journal()
+    assert len(entries) == len(questions)
+    assert len(fake.calls) == len(questions)
+    for entry in entries:
+        question = entry["question"]
+        expected_file = "a.md" if question == "альфа" else "b.md"
+        assert entry["queries"] == [question]
+        assert entry["found"] == [
+            {
+                "file": expected_file,
+                "start": 0,
+                "text": f"{question} общий",
+                "score": 1,
+                "context_id": 1,
+            }
+        ]
+        assert entry["answer"] == f"Ответ {question}\n\nИсточники:\n{expected_file}"
+    assert len(journal.JOURNAL_PATH.read_text(encoding="utf-8").splitlines()) == 10
+
+
+def test_answer_question_direct_with_fake_llm_no_selected_fragments():
+    fake = FakeLLM("ответ")
+    index = [Fragment("doc.md", 0, "совсем другое")]
+
+    outcome = asyncio.run(answer_question("неизвестный вопрос", index, fake))
+
+    assert outcome.status_code == 200
+    assert outcome.body == REFUSAL_TEXT
+    assert fake.calls == []
+    assert outcome.found == []
+
+
+def test_query_helpers_edge_cases():
+    assert token_set("Ёлка-ёж_123") == {"елка", "еж", "123"}
+    assert split_sentences("Первое. Второе! Третье?\nЧетвёртое") == [
+        "Первое.",
+        "Второе!",
+        "Третье?",
+        "Четвёртое",
+    ]
+    assert email_windows("") == []
+    assert fit_question_texts([], 10) == ""
+    assert len(fit_question_texts(["я" * 2000], 100).encode("utf-8")) <= 100

@@ -4,29 +4,27 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="description" content="Демонстрационный интерфейс чата по базе знаний" />
-    <title>База знаний — деморежим</title>
+    <meta name="description" content="Чат для вопросов по базе знаний" />
+    <title>База знаний</title>
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
     <div class="shell">
       <header class="topbar">
         <h1 class="topbar__title">База знаний</h1>
-        <span class="badge">Деморежим</span>
         <button class="ghost" id="clear" type="button">Очистить</button>
       </header>
 
       <p class="notice">
-        Поиск по документам ещё не подключён. Ваш вопрос остаётся в этой вкладке.
+        Вопросы записываются в локальный журнал на сервере. Кнопка «Очистить»
+        очищает только текущую вкладку.
       </p>
       <noscript>
         <p class="notice notice--warn">Для работы чата нужен JavaScript.</p>
       </noscript>
 
       <main class="chat" id="chat">
-        <p class="empty" id="empty">
-          Задайте вопрос, чтобы увидеть пример ответа с источниками.
-        </p>
+        <p class="empty" id="empty">Задайте вопрос по документам.</p>
         <div
           class="feed"
           id="feed"

@@ -96,16 +96,6 @@ button:focus-visible {
   letter-spacing: -0.01em;
 }
 
-.badge {
-  padding: 0.1rem 0.55rem;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent-strong);
-  font-size: 0.75rem;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
 .ghost {
   margin-left: auto;
   padding: 0.3rem 0.8rem;

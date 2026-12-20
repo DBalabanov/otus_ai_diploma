@@ -1,8 +1,8 @@
-const DEMO_URL = "/static/demo.txt";
+const ASK_URL = "/ask";
 const SOURCES_TITLE = "Источники:";
 const MAX_INPUT_HEIGHT = 144;
 const ERROR_TEXT =
-  "Не удалось получить демонстрационный ответ. Проверьте подключение и попробуйте снова.";
+  "Не удалось получить ответ. Проверьте подключение и попробуйте снова.";
 
 const chat = document.querySelector("#chat");
 const feed = document.querySelector("#feed");
@@ -114,16 +114,18 @@ function setPending(value) {
   feed.setAttribute("aria-busy", String(value));
 }
 
-async function loadDemo() {
-  const response = await fetch(DEMO_URL, {
-    method: "GET",
+async function askQuestion(text) {
+  const response = await fetch(ASK_URL, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+    body: text,
     cache: "no-store",
     signal: controller.signal,
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const text = (await response.text()).trim();
-  if (!text) throw new Error("empty response");
-  return text;
+  const answer = (await response.text()).trim();
+  if (!answer) throw new Error("empty response");
+  return answer;
 }
 
 async function sendQuestion() {
@@ -145,7 +147,7 @@ async function sendQuestion() {
 
   let answer = null;
   try {
-    answer = await loadDemo();
+    answer = await askQuestion(text);
   } catch {
     answer = null;
   }

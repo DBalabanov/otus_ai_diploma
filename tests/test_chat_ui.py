@@ -26,8 +26,10 @@ def test_index_returns_chat_page(client):
 
     html = response.text
     assert '<html lang="ru">' in html
-    for text in ("База знаний", "Деморежим", "Очистить", "не подключён"):
+    for text in ("База знаний", "Очистить", "журнал", "только текущую вкладку"):
         assert text in html
+    assert "Деморежим" not in html
+    assert "не подключён" not in html
     for asset in ('href="/static/styles.css"', 'src="/static/app.js"'):
         assert asset in html
 
@@ -36,7 +38,7 @@ def test_index_returns_chat_page(client):
     ("path", "expected_type"),
     [
         ("/static/styles.css", "text/css"),
-        ("/static/demo.txt", "text/plain"),
+        ("/static/app.js", "text/javascript"),
     ],
 )
 def test_static_asset_content_types(client, path, expected_type):
@@ -48,39 +50,20 @@ def test_static_asset_content_types(client, path, expected_type):
     assert "charset=utf-8" in content_type
 
 
-def test_javascript_module_content_type(client):
-    response = client.get("/static/app.js")
-
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith(
-        ("text/javascript", "application/javascript")
-    )
-
-
-def test_demo_example_is_plain_text_utf8_with_sources(client):
-    response = client.get("/static/demo.txt")
-
-    assert response.status_code == 200
-    text = response.content.decode("utf-8")
-    assert "не подключён" in text.lower()
-
-    body, separator, block = text.strip().rpartition("\n\n")
-    assert separator == "\n\n"
-    assert body.strip()
-
-    lines = block.splitlines()
-    assert lines[0] == "Источники:"
-    paths = lines[1:]
-    assert len(paths) == 2
-    assert all(path.startswith("пример/") for path in paths)
-    assert all(path.strip() == path and path for path in paths)
+def test_demo_example_is_removed(client):
+    assert client.get("/static/demo.txt").status_code == 404
+    html = client.get("/").text
+    script = client.get("/static/app.js").text
+    assert "demo.txt" not in html
+    assert "demo.txt" not in script
+    assert "пример/" not in html
 
 
 def test_static_is_served_outside_project_directory(client, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
 
     assert client.get("/").status_code == 200
-    for path in ("/static/styles.css", "/static/app.js", "/static/demo.txt"):
+    for path in ("/static/styles.css", "/static/app.js"):
         assert client.get(path).status_code == 200
 
 
@@ -102,11 +85,6 @@ def test_application_files_are_not_exposed(client, path):
     assert response.status_code == 404
 
 
-def test_ask_endpoint_is_absent(client):
-    assert client.post("/ask", content="Вопрос").status_code == 404
-    assert client.get("/ask").status_code == 404
-
-
 def test_ready_endpoint_is_preserved(client):
     response = client.get("/ready")
 
@@ -122,11 +100,27 @@ def test_page_has_no_external_resources(client):
     assert "//cdn" not in html
 
 
-def test_client_script_requests_only_fixed_demo_example(client):
+def test_client_script_posts_only_current_question_to_ask(client):
     script = client.get("/static/app.js").text
 
-    assert '"/static/demo.txt"' in script
-    assert "/ask" not in script
-    assert "POST" not in script
+    assert '"/ask"' in script
+    assert "POST" in script
+    assert "text/plain" in script
+    assert "demo.txt" not in script
     assert "clipboard" not in script.lower()
     assert "innerHTML" not in script
+    assert "localStorage" not in script
+    assert "sessionStorage" not in script
+    assert 'body: text' in script, "Отправляется только текст текущего вопроса"
+
+
+def test_clear_button_and_restore_question_are_preserved(client):
+    script = client.get("/static/app.js").text
+
+    assert 'clearButton.addEventListener("click", clearChat)' in script
+    assert "feed.replaceChildren()" in script
+    assert "AbortController" in script
+    assert "controller.abort()" in script
+    assert "input.value = text" in script
+    assert "current !== attempt" in script
+    assert "textContent" in script
