@@ -562,7 +562,7 @@ def test_endpoint_short_question_success_and_journal(monkeypatch, tmp_path):
     assert len(fake.calls) == 1
     system, user = fake.calls[0]
     assert system == SYSTEM_PROMPT
-    assert "Источники: [1] [3]" in system
+    assert "Источники: [1] [3]" in system.splitlines()
     assert REFUSAL_TEXT in system
     assert QUESTION in user
     assert fragment_text in user

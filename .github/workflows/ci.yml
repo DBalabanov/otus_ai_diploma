@@ -15,4 +15,4 @@ jobs:
           version: "0.13.8"
           python-version: "3.12"
       - run: uv run --locked pytest
-      - run: uv run --locked ruff check app tests
+      - run: uv run --locked ruff check app tests .pi/skills/rag-eval
