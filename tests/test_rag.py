@@ -611,6 +611,87 @@ def test_endpoint_reference_order_and_no_duplicate_paths(monkeypatch, tmp_path):
     ]
 
 
+def test_endpoint_bm25_orders_rare_term_first_and_logs_scores(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(
+        tmp_path / "docs",
+        {
+            "a-archive.md": "архив",
+            "b-archive.md": "архив",
+            "c-comet.md": "комета",
+        },
+    )
+    fake_answer = "Ответ.\nИсточники: [1]"
+
+    simple_fake = FakeLLM(fake_answer)
+    with running_client(monkeypatch, simple_fake, corpus) as client:
+        simple_response = post_question(client, "архив комета")
+
+    assert simple_response.status_code == 200
+    assert simple_response.text == "Ответ.\n\nИсточники:\na-archive.md"
+    entries = read_journal()
+    assert len(entries) == 1
+    simple_entry = entries[0]
+    assert simple_entry["queries"] == ["архив комета"]
+    assert [
+        (item["file"], item["score"], item["context_id"])
+        for item in simple_entry["found"]
+    ] == [
+        ("a-archive.md", 1, 1),
+        ("b-archive.md", 1, 2),
+        ("c-comet.md", 1, 3),
+    ]
+    assert all(
+        type(item["score"]) is int for item in simple_entry["found"]
+    )
+
+    bm25_fake = FakeLLM(fake_answer)
+    monkeypatch.setenv("RETRIEVAL", "bm25")
+    with running_client(monkeypatch, bm25_fake, corpus) as client:
+        bm25_response = post_question(client, "архив комета")
+
+    assert bm25_response.status_code == 200
+    assert bm25_response.text == "Ответ.\n\nИсточники:\nc-comet.md"
+    assert len(bm25_fake.calls) == 1
+    assert "[1] комета" in bm25_fake.calls[0][1]
+    bm25_entry = read_journal()[1]
+    assert bm25_entry["queries"] == simple_entry["queries"]
+    assert [
+        (item["file"], item["context_id"])
+        for item in bm25_entry["found"]
+    ] == [
+        ("c-comet.md", 1),
+        ("a-archive.md", 2),
+        ("b-archive.md", 3),
+    ]
+    scores = [item["score"] for item in bm25_entry["found"]]
+    assert scores == pytest.approx(
+        [0.9808292530117263, 0.47000362924573563, 0.47000362924573563]
+    )
+    assert all(type(score) is float for score in scores)
+
+
+def test_endpoint_bm25_no_match_refuses_without_model(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(
+        tmp_path / "docs", {"guide.md": "совсем другой текст"}
+    )
+    fake = FakeLLM("не должен вызываться")
+    monkeypatch.setenv("RETRIEVAL", "bm25")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "несуществующие слова")
+
+    assert response.status_code == 200
+    assert response.text == REFUSAL_TEXT
+    assert fake.calls == []
+    entry = read_journal()[0]
+    assert entry["queries"] == ["несуществующие слова"]
+    assert entry["found"] == []
+
+
 def test_endpoint_no_match_returns_refusal_without_model_and_logs(
     monkeypatch, tmp_path
 ):
@@ -822,9 +903,9 @@ def test_endpoint_timeout_during_preparation_is_504_and_logged(
     fake = FakeLLM("ответ")
     original_prepare = pipeline.prepare_question
 
-    def slow_prepare(text, index):
+    def slow_prepare(text, index, retrieval="simple"):
         time.sleep(0.01)
-        return original_prepare(text, index)
+        return original_prepare(text, index, retrieval)
 
     monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.001)
     monkeypatch.setattr(pipeline, "prepare_question", slow_prepare)
@@ -849,11 +930,11 @@ def test_timeout_does_not_affect_concurrent_request(monkeypatch, tmp_path):
     normal_timeout = pipeline.PROCESSING_TIMEOUT_SECONDS
     slow_started = threading.Event()
 
-    def selective_prepare(text, index):
+    def selective_prepare(text, index, retrieval="simple"):
         if "медленный" in text:
             slow_started.set()
             time.sleep(0.05)
-        return original_prepare(text, index)
+        return original_prepare(text, index, retrieval)
 
     monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.001)
     monkeypatch.setattr(pipeline, "prepare_question", selective_prepare)

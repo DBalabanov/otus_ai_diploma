@@ -2,6 +2,8 @@ from typing import Literal
 
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 
+Retrieval = Literal["simple", "bm25"]
+
 
 class Settings(BaseModel):
     model_config = ConfigDict(
@@ -15,4 +17,4 @@ class Settings(BaseModel):
         default="http://host.docker.internal:11434/v1", strict=True
     )
     llm_model: str = Field(default="qwen3:8b", min_length=1)
-    retrieval: Literal["simple"] = "simple"
+    retrieval: Retrieval = "simple"

@@ -70,7 +70,10 @@ async def ask(request: Request) -> PlainTextResponse:
         return PlainTextResponse(BAD_REQUEST_TEXT, status_code=400)
 
     outcome = await answer_question(
-        question, request.app.state.index, request.app.state.llm
+        question,
+        request.app.state.index,
+        request.app.state.llm,
+        retrieval=request.app.state.settings.retrieval,
     )
     try:
         journal.write_entry(outcome.journal_entry(question))

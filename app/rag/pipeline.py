@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from app.config import Retrieval
 from app.generation.client import GenerationError, LLMClient
 from app.indexing.build import Fragment
 from app.rag.answer import REFUSAL_TEXT, InvalidAnswerError, format_answer
@@ -75,7 +76,9 @@ class AskOutcome:
 
 
 def prepare_question(
-    text: str, index: Sequence[Fragment]
+    text: str,
+    index: Sequence[Fragment],
+    retrieval: Retrieval = "simple",
 ) -> PreparedQuestion:
     """Подготовить поисковые запросы, выдачу и текст для модели."""
     if utf8_length(text) <= SHORT_QUESTION_MAX_BYTES:
@@ -94,7 +97,7 @@ def prepare_question(
             model_question = ""
             fallback = True
 
-    found = search(index, queries)
+    found = search(index, queries, retrieval)
     if not found:
         return PreparedQuestion(queries, found, None, [])
 
@@ -118,7 +121,10 @@ def prepare_question(
 
 
 async def answer_question(
-    question: str, index: Sequence[Fragment], llm: LLMClient
+    question: str,
+    index: Sequence[Fragment],
+    llm: LLMClient,
+    retrieval: Retrieval = "simple",
 ) -> AskOutcome:
     """Обработать принятый вопрос и вернуть статус, тело и данные журнала."""
     text = question.strip()
@@ -127,7 +133,7 @@ async def answer_question(
     prepared = PreparedQuestion([], [], None, [])
     try:
         async with asyncio.timeout(timeout_seconds):
-            prepared = prepare_question(text, index)
+            prepared = prepare_question(text, index, retrieval)
             if time.monotonic() - started >= timeout_seconds:
                 return AskOutcome(
                     504, TIMEOUT_TEXT, prepared.queries, prepared.found
