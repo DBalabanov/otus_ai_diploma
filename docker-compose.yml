@@ -6,7 +6,7 @@ services:
     environment:
       LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
       LLM_MODEL: ${LLM_MODEL:-qwen3:8b}
-      RETRIEVAL: ${RETRIEVAL:-simple}
+      RETRIEVAL: ${RETRIEVAL:-bm25-guard}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

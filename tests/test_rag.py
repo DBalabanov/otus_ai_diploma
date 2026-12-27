@@ -50,8 +50,9 @@ QUESTION = "Где живёт кошка Абсцисса?"
 
 @pytest.fixture(autouse=True)
 def isolated_env(monkeypatch, tmp_path):
-    for key in ("LLM_BASE_URL", "LLM_MODEL", "RETRIEVAL"):
+    for key in ("LLM_BASE_URL", "LLM_MODEL"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RETRIEVAL", "simple")
     monkeypatch.setattr(
         journal, "JOURNAL_PATH", tmp_path / "logs" / "queries.jsonl"
     )
@@ -169,6 +170,34 @@ def running_client(
     monkeypatch.setattr(main, "LLMClient", lambda **kwargs: fake)
     with TestClient(main.app) as client:
         yield client
+
+
+@contextmanager
+def running_index_client(monkeypatch, fake: FakeLLM, index):
+    monkeypatch.setattr(main, "build_index", lambda root: index)
+    with running_client(monkeypatch, fake) as client:
+        yield client
+
+
+def guard_padded(word: str, size: int) -> str:
+    prefix = f"{word} "
+    return prefix + "x" * (size - len(prefix.encode("utf-8")))
+
+
+def guard_index(size: int = 4_500, bridges: int = 2) -> list[Fragment]:
+    fragments = [
+        Fragment("alpha.md", 0, guard_padded("альфа", size)),
+        Fragment("beta.md", 0, guard_padded("бета", size)),
+    ]
+    fragments.extend(
+        Fragment(
+            f"common{number}.md",
+            0,
+            guard_padded("общий", size),
+        )
+        for number in range(1, bridges + 1)
+    )
+    return fragments
 
 
 def post_question(
@@ -2222,7 +2251,9 @@ def test_answer_question_direct_with_fake_llm_no_selected_fragments():
     fake = FakeLLM("ответ")
     index = [Fragment("doc.md", 0, "совсем другое")]
 
-    outcome = asyncio.run(answer_question("неизвестный вопрос", index, fake))
+    outcome = asyncio.run(
+        answer_question("неизвестный вопрос", index, fake, retrieval="simple")
+    )
 
     assert outcome.status_code == 200
     assert outcome.body == REFUSAL_TEXT
@@ -2241,3 +2272,350 @@ def test_query_helpers_edge_cases():
     assert email_windows("") == []
     assert fit_question_texts([], 10) == ""
     assert len(fit_question_texts(["я" * 2000], 100).encode("utf-8")) <= 100
+
+
+# --- Защита лидера после RRF (011-bm25-guard) ---
+
+
+@pytest.mark.parametrize("retrieval", [None, "bm25-guard"], ids=["default", "explicit"])
+def test_endpoint_bm25_guard_promotes_lost_leader_and_logs_final_order(
+    monkeypatch, retrieval,
+):
+    index = guard_index()
+    question = "альфа общий"
+    rewrite = "бета общий"
+    fake = rewrite_fake(rewrite, "Ответ.\nИсточники: [1]")
+    original_search = pipeline.search
+    searches: list[list[str]] = []
+
+    def counting_search(index, queries, retrieval="simple"):
+        searches.append(list(queries))
+        return original_search(index, queries, retrieval)
+
+    if retrieval is None:
+        monkeypatch.delenv("RETRIEVAL")
+    else:
+        monkeypatch.setenv("RETRIEVAL", retrieval)
+    monkeypatch.setattr(pipeline, "search", counting_search)
+
+    with running_index_client(monkeypatch, fake, index) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nalpha.md"
+    assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
+    assert searches == [[question], [rewrite]], "Ровно два поиска без повторов"
+    assert fake.calls[0] == (REWRITE_SYSTEM_PROMPT, question)
+    assert fake.calls[1][0] == SYSTEM_PROMPT
+    assert question_from_prompt(fake.calls[1][1]) == question
+    assert rewrite not in fake.calls[1][1]
+    assert index[0].text in fake.calls[1][1]
+    assert index[2].text in fake.calls[1][1]
+    assert fake.calls[1][1].count(index[2].text) == 1
+    assert index[1].text not in fake.calls[1][1]
+
+    entry = read_journal()[0]
+    assert entry["question"] == question
+    assert entry["queries"] == [question, rewrite]
+    assert entry["answer"] == response.text
+    expected = [
+        ("alpha.md", 0, 1 / 61 + 1, 1),
+        ("common1.md", 0, 2 / 62, 2),
+        ("common2.md", 0, 2 / 63, None),
+        ("beta.md", 0, 1 / 61, None),
+    ]
+    assert len(entry["found"]) == len(expected)
+    assert len(
+        {(item["file"], item["start"]) for item in entry["found"]}
+    ) == len(expected)
+    for item, (file, start, score, context_id) in zip(
+        entry["found"], expected
+    ):
+        assert (item["file"], item["start"]) == (file, start)
+        assert item["score"] == pytest.approx(score, rel=1e-12)
+        assert item["context_id"] == context_id
+        assert item["text"] == next(
+            fragment.text
+            for fragment in index
+            if fragment.file == file
+        )
+
+
+def test_endpoint_bm25_guard_keeps_order_when_leader_selected_below_fifth(
+    monkeypatch,
+):
+    index = guard_index(size=100, bridges=5)
+    question = "альфа общий"
+    rewrite = "бета общий"
+    fake = rewrite_fake(rewrite, "Ответ.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", "bm25-guard")
+
+    with running_index_client(monkeypatch, fake, index) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\ncommon1.md"
+    entry = read_journal()[0]
+    assert entry["queries"] == [question, rewrite]
+    expected_names = [
+        *[f"common{number}.md" for number in range(1, 6)],
+        "alpha.md",
+        "beta.md",
+    ]
+    assert [item["file"] for item in entry["found"]] == expected_names
+    expected_scores = [
+        *[2 / (60 + number + 1) for number in range(1, 6)],
+        1 / 61,
+        1 / 61,
+    ]
+    assert [item["score"] for item in entry["found"]] == pytest.approx(
+        expected_scores, rel=1e-12
+    )
+    assert [item["context_id"] for item in entry["found"]] == list(
+        range(1, 8)
+    )
+
+
+def test_endpoint_bm25_guard_hint_error_falls_back_to_bm25(
+    monkeypatch, caplog
+):
+    index = guard_index()
+    question = "альфа общий"
+
+    def respond(system: str, user: str) -> str:
+        if system == REWRITE_SYSTEM_PROMPT:
+            raise GenerationError("секретная причина 127.0.0.1")
+        return "Ответ.\nИсточники: [1]"
+
+    fake = FakeLLM(respond)
+    original_search = pipeline.search
+    searches: list[list[str]] = []
+
+    def counting_search(index, queries, retrieval="simple"):
+        searches.append(list(queries))
+        return original_search(index, queries, retrieval)
+
+    monkeypatch.setenv("RETRIEVAL", "bm25-guard")
+    monkeypatch.setattr(pipeline, "search", counting_search)
+
+    with caplog.at_level(logging.INFO), running_index_client(
+        monkeypatch, fake, index
+    ) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nalpha.md"
+    assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
+    assert searches == [[question]], "Второй поиск ради защиты не нужен"
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    expected = search(index, [question], "bm25")
+    assert [(item["file"], item["start"]) for item in entry["found"]] == [
+        (item.file, item.start) for item in expected
+    ]
+    assert [item["score"] for item in entry["found"]] == pytest.approx(
+        [item.score for item in expected], rel=1e-12
+    )
+    assert [item["context_id"] for item in entry["found"]] == [
+        1,
+        2,
+        None,
+    ]
+    messages = fallback_messages(caplog)
+    assert messages == [fallback_message(pipeline.FALLBACK_REASON_GENERATION)]
+    assert "секретная" not in messages[0]
+
+
+def test_endpoint_bm25_guard_local_hint_timeout_falls_back_to_bm25(
+    monkeypatch, caplog
+):
+    index = guard_index()
+    question = "альфа общий"
+
+    class SlowHintLLM(FakeLLM):
+        async def generate(
+            self, system: str, user: str, *, max_tokens: int = MAX_TOKENS
+        ) -> str:
+            self.calls.append((system, user))
+            self.max_tokens.append(max_tokens)
+            if system == REWRITE_SYSTEM_PROMPT:
+                await asyncio.sleep(30)
+                return "бета общий"
+            return "Ответ.\nИсточники: [1]"
+
+    fake = SlowHintLLM()
+    original_search = pipeline.search
+    searches: list[list[str]] = []
+
+    def counting_search(index, queries, retrieval="simple"):
+        searches.append(list(queries))
+        return original_search(index, queries, retrieval)
+
+    monkeypatch.setenv("RETRIEVAL", "bm25-guard")
+    monkeypatch.setattr(pipeline, "search", counting_search)
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(pipeline, "GENERATION_TIMEOUT_SECONDS", 0.1)
+
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO), running_index_client(
+        monkeypatch, fake, index
+    ) as client:
+        response = post_question(client, question)
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nalpha.md"
+    assert elapsed < 3
+    assert len(fake.calls) == 2
+    assert [system for system, _ in fake.calls] == [
+        REWRITE_SYSTEM_PROMPT,
+        SYSTEM_PROMPT,
+    ]
+    assert searches == [[question]]
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    messages = fallback_messages(caplog)
+    assert messages == [
+        fallback_message(pipeline.FALLBACK_REASON_TIME_TIMEOUT)
+    ]
+
+
+def test_endpoint_bm25_guard_long_email_without_requests_keeps_reserve(
+    monkeypatch,
+):
+    index = guard_index(size=3_500)
+    email = ("Альфа общий. " * 100).strip()
+    assert len(email.encode("utf-8")) > 2048
+    assert extract_requests(split_sentences(email)) == []
+    rewrite = "бета общий"
+    fake = rewrite_fake(rewrite, "Ответ.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", "bm25-guard")
+
+    with running_index_client(monkeypatch, fake, index) as client:
+        response = post_question(client, email)
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nalpha.md"
+    assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
+    rewrite_system, rewrite_user = fake.calls[0]
+    assert rewrite_system == REWRITE_SYSTEM_PROMPT
+    answer_system, answer_user = fake.calls[1]
+    assert answer_system == SYSTEM_PROMPT
+    entry = read_journal()[0]
+    assert entry["queries"] == [*email_windows(email), rewrite]
+    assert [(item["file"], item["context_id"]) for item in entry["found"]] == [
+        ("alpha.md", 1),
+        ("common1.md", 2),
+        ("common2.md", None),
+        ("beta.md", None),
+    ]
+    expected_question = select_fallback_question(
+        email,
+        "\n".join(
+            item["text"]
+            for item in entry["found"]
+            if item["context_id"] is not None
+        ),
+    )
+    assert rewrite_user == expected_question
+    assert question_from_prompt(answer_user) == expected_question
+    assert total_bytes(SYSTEM_PROMPT, answer_user) <= MAX_CONTEXT_BYTES
+    assert rewrite not in answer_user
+
+
+def test_endpoint_bm25_guard_answer_error_keeps_guard_and_journal(
+    monkeypatch,
+):
+    index = guard_index()
+    question = "альфа общий"
+    rewrite = "бета общий"
+
+    def respond(system: str, user: str) -> str:
+        if system == REWRITE_SYSTEM_PROMPT:
+            return rewrite
+        raise GenerationError("секретная причина")
+
+    fake = FakeLLM(respond)
+    monkeypatch.setenv("RETRIEVAL", "bm25-guard")
+
+    with running_index_client(monkeypatch, fake, index) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 502
+    assert response.text == GENERATION_ERROR_TEXT
+    assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
+    entry = read_journal()[0]
+    assert entry["queries"] == [question, rewrite]
+    assert [item["file"] for item in entry["found"]] == [
+        "alpha.md",
+        "common1.md",
+        "common2.md",
+        "beta.md",
+    ]
+    assert [item["context_id"] for item in entry["found"]] == [
+        1,
+        2,
+        None,
+        None,
+    ]
+    assert entry["found"][0]["score"] == pytest.approx(
+        1 / 61 + 1, rel=1e-12
+    )
+    assert entry["answer"] == GENERATION_ERROR_TEXT
+
+
+def test_endpoint_bm25_guard_total_timeout_includes_both_calls(
+    monkeypatch,
+):
+    index = guard_index()
+    question = "альфа общий"
+    rewrite = "бета общий"
+
+    class SlowAnswerLLM(FakeLLM):
+        async def generate(
+            self, system: str, user: str, *, max_tokens: int = MAX_TOKENS
+        ) -> str:
+            self.calls.append((system, user))
+            self.max_tokens.append(max_tokens)
+            if system == REWRITE_SYSTEM_PROMPT:
+                return rewrite
+            await asyncio.sleep(30)
+            return "не дождёмся"
+
+    fake = SlowAnswerLLM()
+    monkeypatch.setenv("RETRIEVAL", "bm25-guard")
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(pipeline, "GENERATION_TIMEOUT_SECONDS", 0.1)
+
+    started = time.monotonic()
+    with running_index_client(monkeypatch, fake, index) as client:
+        response = post_question(client, question)
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 504
+    assert response.text == TIMEOUT_TEXT
+    assert elapsed < 3
+    assert len(fake.calls) == 2
+    assert [system for system, _ in fake.calls] == [
+        REWRITE_SYSTEM_PROMPT,
+        SYSTEM_PROMPT,
+    ]
+    entry = read_journal()[0]
+    assert entry["queries"] == [question, rewrite]
+    assert [item["file"] for item in entry["found"]] == [
+        "alpha.md",
+        "common1.md",
+        "common2.md",
+        "beta.md",
+    ]
+    assert [item["context_id"] for item in entry["found"]] == [
+        1,
+        2,
+        None,
+        None,
+    ]
+    assert entry["answer"] == TIMEOUT_TEXT

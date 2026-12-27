@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from app.config import Retrieval
+from app.config import DEFAULT_RETRIEVAL, Retrieval
 from app.generation.client import (
     GENERATION_TIMEOUT_SECONDS,
     GenerationError,
@@ -34,7 +34,7 @@ from app.rag.query import (
     truncate_utf8,
     utf8_length,
 )
-from app.rag.rewrite import merge_rrf, validate_rewrite
+from app.rag.rewrite import apply_guard, merge_rrf, validate_rewrite
 from app.rag.search import FoundFragment, search, token_set
 
 # Общий лимит до 300 секунд с запасом на запись журнала и отправку ответа.
@@ -158,14 +158,28 @@ def _without_context_ids(
     return [replace(fragment, context_id=None) for fragment in found]
 
 
+def _selected_keys(
+    parsed: ParsedQuestion, found: Sequence[FoundFragment]
+) -> set[tuple[str, int]]:
+    """Определить, какие фрагменты отбирает обычный контекст."""
+    copies = _without_context_ids(found)
+    if parsed.fallback:
+        selected = select_fragments(
+            copies, reserve_question_bytes=QUESTION_MAX_BYTES
+        )
+    else:
+        selected = select_fragments(copies, question=parsed.model_question)
+    return {(fragment.file, fragment.start) for fragment in selected}
+
+
 def prepare_question(
     text: str,
     index: Sequence[Fragment],
     retrieval: Retrieval = "simple",
 ) -> PreparedQuestion:
     """Подготовить поисковые запросы, выдачу и текст для модели."""
-    if retrieval == "bm25-rewrite":
-        raise ValueError("Режим bm25-rewrite готовится асинхронно")
+    if retrieval in ("bm25-rewrite", "bm25-guard"):
+        raise ValueError(f"Режим {retrieval} готовится асинхронно")
     parsed = parse_question(text)
     found = search(index, parsed.queries, retrieval)
     return finalize_question(text, parsed, found)
@@ -193,6 +207,8 @@ async def _prepare_rewrite_question(
     progress: PreparedQuestion,
     started: float,
     timeout_seconds: float,
+    *,
+    guard: bool = False,
 ) -> PreparedQuestion:
     parsed = parse_question(text)
     queries = parsed.queries
@@ -254,9 +270,20 @@ async def _prepare_rewrite_question(
     if rewrite is None:
         LOGGER.warning(FALLBACK_LOG_MESSAGE, FALLBACK_REASON_VALIDATION)
     else:
+        original_found = found
         queries = [*queries, rewrite]
         second_found = search(index, [rewrite], "bm25")
-        found = merge_rrf(found, second_found, index)
+        found = merge_rrf(original_found, second_found, index)
+        if guard:
+            found = apply_guard(
+                found,
+                original_found,
+                second_found,
+                index,
+                parsed.queries,
+                rewrite,
+                _selected_keys(parsed, found),
+            )
 
     return finalize_question(text, parsed, found, queries)
 
@@ -276,7 +303,7 @@ async def answer_question(
     question: str,
     index: Sequence[Fragment],
     llm: LLMClient,
-    retrieval: Retrieval = "simple",
+    retrieval: Retrieval = DEFAULT_RETRIEVAL,
 ) -> AskOutcome:
     """Обработать принятый вопрос и вернуть статус, тело и данные журнала."""
     text = question.strip()
@@ -286,7 +313,7 @@ async def answer_question(
     generation_started = False
     try:
         async with asyncio.timeout(timeout_seconds):
-            if retrieval == "bm25-rewrite":
+            if retrieval in ("bm25-rewrite", "bm25-guard"):
                 prepared = await _prepare_rewrite_question(
                     text,
                     index,
@@ -294,6 +321,7 @@ async def answer_question(
                     prepared,
                     started,
                     timeout_seconds,
+                    guard=retrieval == "bm25-guard",
                 )
             else:
                 prepared = prepare_question(text, index, retrieval)
