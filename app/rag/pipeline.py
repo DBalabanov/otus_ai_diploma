@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.config import Retrieval
@@ -14,6 +14,7 @@ from app.indexing.build import Fragment
 from app.rag.answer import REFUSAL_TEXT, InvalidAnswerError, format_answer
 from app.rag.prompt import (
     QUESTION_MAX_BYTES,
+    REWRITE_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
     build_user_message,
     select_fragments,
@@ -28,7 +29,8 @@ from app.rag.query import (
     truncate_utf8,
     utf8_length,
 )
-from app.rag.search import FoundFragment, search
+from app.rag.rewrite import merge_rrf, validate_rewrite
+from app.rag.search import FoundFragment, search, token_set
 
 # Общий лимит до 300 секунд с запасом на запись журнала и отправку ответа.
 ASK_TIME_LIMIT_SECONDS = 300.0
@@ -48,6 +50,13 @@ class PreparedQuestion:
     found: list[FoundFragment]
     user_message: str | None
     fragments: list[FoundFragment]
+
+
+@dataclass
+class ParsedQuestion:
+    queries: list[str]
+    model_question: str
+    fallback: bool
 
 
 @dataclass
@@ -75,49 +84,116 @@ class AskOutcome:
         }
 
 
+def parse_question(text: str) -> ParsedQuestion:
+    """Выбрать исходные запросы и вопрос для ответа по длине сообщения."""
+    if utf8_length(text) <= SHORT_QUESTION_MAX_BYTES:
+        return ParsedQuestion([text], text, False)
+    sentences = split_sentences(text)
+    requests = extract_requests(sentences)
+    if requests:
+        return ParsedQuestion(
+            requests,
+            fit_question_texts(requests, QUESTION_MAX_BYTES),
+            False,
+        )
+    return ParsedQuestion(email_windows(text) or [text], "", True)
+
+
+def finalize_question(
+    text: str,
+    parsed: ParsedQuestion,
+    found: list[FoundFragment],
+    queries: list[str] | None = None,
+) -> PreparedQuestion:
+    """Отобрать контекст по окончательной выдаче и собрать сообщение модели."""
+    final_queries = parsed.queries if queries is None else queries
+    if not found:
+        return PreparedQuestion(final_queries, found, None, [])
+
+    if parsed.fallback:
+        selected = select_fragments(
+            found, reserve_question_bytes=QUESTION_MAX_BYTES
+        )
+        if not selected:
+            return PreparedQuestion(final_queries, found, None, [])
+        combined = "\n".join(fragment.text for fragment in selected)
+        model_question = select_fallback_question(text, combined)
+        if not model_question:
+            model_question = truncate_utf8(text, QUESTION_MAX_BYTES)
+    else:
+        selected = select_fragments(found, question=parsed.model_question)
+        if not selected:
+            return PreparedQuestion(final_queries, found, None, [])
+        model_question = parsed.model_question
+
+    message = build_user_message(model_question, selected)
+    return PreparedQuestion(final_queries, found, message, selected)
+
+
+def _preliminary_selection(
+    found: Sequence[FoundFragment],
+) -> list[FoundFragment]:
+    """Отобрать фрагменты для вопроса без просьб, не назначая номера контекста."""
+    copies = [replace(fragment, context_id=None) for fragment in found]
+    return select_fragments(copies, reserve_question_bytes=QUESTION_MAX_BYTES)
+
+
+def _without_context_ids(
+    found: Sequence[FoundFragment],
+) -> list[FoundFragment]:
+    return [replace(fragment, context_id=None) for fragment in found]
+
+
 def prepare_question(
     text: str,
     index: Sequence[Fragment],
     retrieval: Retrieval = "simple",
 ) -> PreparedQuestion:
     """Подготовить поисковые запросы, выдачу и текст для модели."""
-    if utf8_length(text) <= SHORT_QUESTION_MAX_BYTES:
-        queries = [text]
-        model_question = text
-        fallback = False
-    else:
-        sentences = split_sentences(text)
-        requests = extract_requests(sentences)
-        if requests:
-            queries = requests
-            model_question = fit_question_texts(requests, QUESTION_MAX_BYTES)
-            fallback = False
-        else:
-            queries = email_windows(text) or [text]
-            model_question = ""
-            fallback = True
+    if retrieval == "bm25-rewrite":
+        raise ValueError("Режим bm25-rewrite готовится асинхронно")
+    parsed = parse_question(text)
+    found = search(index, parsed.queries, retrieval)
+    return finalize_question(text, parsed, found)
 
-    found = search(index, queries, retrieval)
-    if not found:
-        return PreparedQuestion(queries, found, None, [])
 
-    if fallback:
-        selected = select_fragments(
-            found, reserve_question_bytes=QUESTION_MAX_BYTES
-        )
-        if not selected:
-            return PreparedQuestion(queries, found, None, [])
+async def _prepare_rewrite_question(
+    text: str,
+    index: Sequence[Fragment],
+    llm: LLMClient,
+    progress: PreparedQuestion,
+    started: float,
+    timeout_seconds: float,
+) -> PreparedQuestion:
+    parsed = parse_question(text)
+    queries = parsed.queries
+    found = search(index, queries, "bm25")
+    progress.queries = queries
+    progress.found = found
+
+    if parsed.fallback:
+        selected = _preliminary_selection(found)
         combined = "\n".join(fragment.text for fragment in selected)
-        model_question = select_fallback_question(text, combined)
-        if not model_question:
-            model_question = truncate_utf8(text, QUESTION_MAX_BYTES)
+        rewrite_question = select_fallback_question(text, combined)
     else:
-        selected = select_fragments(found, question=model_question)
-        if not selected:
-            return PreparedQuestion(queries, found, None, [])
+        rewrite_question = parsed.model_question
 
-    message = build_user_message(model_question, selected)
-    return PreparedQuestion(queries, found, message, selected)
+    has_terms = bool(token_set(rewrite_question)) or any(
+        bool(token_set(query)) for query in queries
+    )
+    if has_terms and time.monotonic() - started < timeout_seconds:
+        raw = await llm.generate(REWRITE_SYSTEM_PROMPT, rewrite_question)
+        if time.monotonic() - started >= timeout_seconds:
+            return PreparedQuestion(queries, found, None, [])
+        rewrite = validate_rewrite(raw, queries)
+        if time.monotonic() - started >= timeout_seconds:
+            return PreparedQuestion(queries, found, None, [])
+        if rewrite is not None:
+            queries = [*queries, rewrite]
+            second_found = search(index, [rewrite], "bm25")
+            found = merge_rrf(found, second_found, index)
+
+    return finalize_question(text, parsed, found, queries)
 
 
 async def answer_question(
@@ -131,24 +207,46 @@ async def answer_question(
     timeout_seconds = PROCESSING_TIMEOUT_SECONDS
     started = time.monotonic()
     prepared = PreparedQuestion([], [], None, [])
+    generation_started = False
     try:
         async with asyncio.timeout(timeout_seconds):
-            prepared = prepare_question(text, index, retrieval)
+            if retrieval == "bm25-rewrite":
+                prepared = await _prepare_rewrite_question(
+                    text,
+                    index,
+                    llm,
+                    prepared,
+                    started,
+                    timeout_seconds,
+                )
+            else:
+                prepared = prepare_question(text, index, retrieval)
             if time.monotonic() - started >= timeout_seconds:
                 return AskOutcome(
-                    504, TIMEOUT_TEXT, prepared.queries, prepared.found
+                    504,
+                    TIMEOUT_TEXT,
+                    prepared.queries,
+                    _without_context_ids(prepared.found),
                 )
             if prepared.user_message is None:
                 return AskOutcome(
                     200, REFUSAL_TEXT, prepared.queries, prepared.found
                 )
+            generation_started = True
             raw_answer = await llm.generate(SYSTEM_PROMPT, prepared.user_message)
             body = format_answer(raw_answer, prepared.fragments)
+            if time.monotonic() - started >= timeout_seconds:
+                return AskOutcome(
+                    504, TIMEOUT_TEXT, prepared.queries, prepared.found
+                )
             return AskOutcome(200, body, prepared.queries, prepared.found)
     except TimeoutError:
-        return AskOutcome(
-            504, TIMEOUT_TEXT, prepared.queries, prepared.found
+        found = (
+            prepared.found
+            if generation_started
+            else _without_context_ids(prepared.found)
         )
+        return AskOutcome(504, TIMEOUT_TEXT, prepared.queries, found)
     except GenerationError:
         return AskOutcome(
             502, GENERATION_ERROR_TEXT, prepared.queries, prepared.found

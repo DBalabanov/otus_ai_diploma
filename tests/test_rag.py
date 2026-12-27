@@ -29,6 +29,7 @@ from app.rag.pipeline import (
 from app.rag.prompt import (
     MAX_CONTEXT_BYTES,
     QUESTION_MAX_BYTES,
+    REWRITE_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
     build_user_message,
     select_fragments,
@@ -71,6 +72,42 @@ class FakeLLM:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+class FakeClock:
+    def __init__(self, now: float = 0.0):
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def rewrite_fake(
+    rewrite: str, answer: str = "Ответ.\nИсточники: [1]"
+) -> FakeLLM:
+    def respond(system: str, user: str) -> str:
+        if system == REWRITE_SYSTEM_PROMPT:
+            return rewrite
+        return answer
+
+    return FakeLLM(respond)
+
+
+def question_from_prompt(user: str) -> str:
+    return user.split("Вопрос:\n", 1)[1].split("\n\nФрагменты:\n", 1)[0]
+
+
+def long_email_without_requests(
+    sentence: str = "Красный блокнот лежит на столе.",
+) -> str:
+    filler = [
+        f"Нейтральное предложение номер {number} про погоду и природу."
+        for number in range(60)
+    ]
+    email = "\n".join([*filler[:30], sentence, *filler[30:]])
+    assert len(email.encode("utf-8")) > 2048
+    assert extract_requests(split_sentences(email)) == []
+    return email
 
 
 def make_corpus(root: Path, documents: dict[str, str]) -> Path:
@@ -690,6 +727,585 @@ def test_endpoint_bm25_no_match_refuses_without_model(
     entry = read_journal()[0]
     assert entry["queries"] == ["несуществующие слова"]
     assert entry["found"] == []
+
+
+def test_endpoint_bm25_rewrite_finds_fact_by_second_query_and_logs_both_calls(
+    monkeypatch, tmp_path
+):
+    fragment_text = "Вместимость зала — 80 мест."
+    corpus = make_corpus(tmp_path / "docs", {"hall.md": fragment_text})
+    question = "Сколько посетителей поместится?"
+    rewrite = "вместимость зала"
+    fake = rewrite_fake(rewrite, "80 посетителей.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == "80 посетителей.\n\nИсточники:\nhall.md"
+    assert len(fake.calls) == 2
+    rewrite_system, rewrite_user = fake.calls[0]
+    assert rewrite_system == REWRITE_SYSTEM_PROMPT
+    assert rewrite_system != SYSTEM_PROMPT
+    assert rewrite_user == question
+    assert fragment_text not in rewrite_user
+    answer_system, answer_user = fake.calls[1]
+    assert answer_system == SYSTEM_PROMPT
+    assert question_from_prompt(answer_user) == question
+    assert fragment_text in answer_user
+    assert rewrite not in answer_user
+    entry = read_journal()[0]
+    assert entry["question"] == question
+    assert entry["queries"] == [question, rewrite]
+    assert entry["answer"] == response.text
+    assert len(entry["found"]) == 1
+    found = entry["found"][0]
+    assert found == {
+        "file": "hall.md",
+        "start": 0,
+        "text": fragment_text,
+        "score": found["score"],
+        "context_id": 1,
+    }
+    assert found["score"] == pytest.approx(1 / 61, rel=1e-12)
+
+
+def test_endpoint_bm25_rewrite_empty_final_result_refuses_without_answer_call(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "совсем другой текст"})
+    question = "несуществующие слова"
+    rewrite = "тоже отсутствует"
+    fake = rewrite_fake(rewrite, "не должен использоваться")
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == REFUSAL_TEXT
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    entry = read_journal()[0]
+    assert entry["queries"] == [question, rewrite]
+    assert entry["found"] == []
+    assert entry["answer"] == REFUSAL_TEXT
+
+
+def test_endpoint_bm25_rewrite_punctuation_question_skips_model(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "текст"})
+    fake = rewrite_fake("не важно")
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+    question = "!!! ??? ..."
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == REFUSAL_TEXT
+    assert fake.calls == []
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    assert entry["found"] == []
+    assert entry["answer"] == REFUSAL_TEXT
+
+
+@pytest.mark.parametrize(
+    "rewrite",
+    [
+        "АРХИВ",
+        "  АРХИВ  ",
+        "архив\nдругое",
+        "я" * 257,
+        "!!! ???",
+        "комета " + chr(0xD800),
+    ],
+    ids=[
+        "duplicate",
+        "duplicate-with-spaces",
+        "multiline",
+        "too-long",
+        "tokenless",
+        "lone-surrogate",
+    ],
+)
+def test_endpoint_bm25_rewrite_invalid_result_keeps_original_bm25(
+    monkeypatch, tmp_path, rewrite
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "архив"})
+    question = "архив"
+    fake = rewrite_fake(rewrite, "Ответ.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nguide.md"
+    assert len(fake.calls) == 2
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    assert fake.calls[1][0] == SYSTEM_PROMPT
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    assert len(entry["found"]) == 1
+    found = entry["found"][0]
+    assert found["file"] == "guide.md"
+    assert found["score"] == pytest.approx(0.28768207245178085, rel=1e-9)
+    assert found["context_id"] == 1
+    assert entry["answer"] == response.text
+
+
+def test_endpoint_bm25_rewrite_accepts_exactly_512_bytes_cyrillic(
+    monkeypatch, tmp_path
+):
+    rewrite = "я" * 256
+    assert len(rewrite.encode("utf-8")) == 512
+    corpus = make_corpus(tmp_path / "docs", {"doc.md": rewrite})
+    question = "исходный запрос"
+    fake = rewrite_fake(rewrite, "Ответ.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\ndoc.md"
+    assert len(fake.calls) == 2
+    entry = read_journal()[0]
+    assert entry["queries"] == [question, rewrite]
+    assert len(entry["found"]) == 1
+    assert entry["found"][0]["file"] == "doc.md"
+    assert entry["found"][0]["score"] == pytest.approx(1 / 61, rel=1e-12)
+    assert entry["found"][0]["context_id"] == 1
+
+
+def test_endpoint_bm25_rewrite_skips_over_512_bytes_cyrillic(
+    monkeypatch, tmp_path
+):
+    rewrite = "я" * 256 + "a"
+    assert len(rewrite.encode("utf-8")) == 513
+    corpus = make_corpus(tmp_path / "docs", {"doc.md": "я" * 256})
+    question = "исходный запрос"
+    fake = rewrite_fake(rewrite, "Ответ.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == REFUSAL_TEXT
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    assert entry["found"] == []
+    assert entry["answer"] == REFUSAL_TEXT
+
+
+def test_endpoint_bm25_rewrite_long_email_multiple_requests_order(
+    monkeypatch, tmp_path
+):
+    filler = "Нейтральное предложение для объёма письма. " * 60
+    first = "Прошу найти кошку."
+    second = "Назовите высоту обсерватории."
+    email = filler + first + " " + second + filler
+    corpus = make_corpus(
+        tmp_path / "docs",
+        {
+            "cat.md": "кошку найти Абсцисса",
+            "height.md": "высоту обсерватории 2870 плинтов",
+        },
+    )
+    rewrite = "кошку высоту"
+    fake = rewrite_fake(rewrite, "Ответ.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+    expected_question = fit_question_texts([first, second])
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, email)
+
+    assert response.status_code == 200
+    assert len(fake.calls) == 2
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    assert fake.calls[0][1] == expected_question
+    assert fake.calls[1][0] == SYSTEM_PROMPT
+    assert question_from_prompt(fake.calls[1][1]) == expected_question
+    entry = read_journal()[0]
+    assert entry["queries"] == [first, second, rewrite]
+    assert {item["file"] for item in entry["found"]} == {
+        "cat.md",
+        "height.md",
+    }
+    assert [item["context_id"] for item in entry["found"]] == [1, 2]
+
+
+def test_endpoint_bm25_rewrite_long_email_without_requests_uses_fallback(
+    monkeypatch, tmp_path
+):
+    sentence = "Красный блокнот лежит на столе."
+    email = long_email_without_requests(sentence)
+    corpus = make_corpus(
+        tmp_path / "docs",
+        {
+            "notes.md": "красный блокнот лежит на столе",
+            "second.md": "синяя тумба",
+        },
+    )
+    rewrite = "синяя тумба"
+    fake = rewrite_fake(rewrite, "Ответ.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, email)
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nnotes.md"
+    assert len(fake.calls) == 2
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    assert fake.calls[0][1] == select_fallback_question(
+        email, "красный блокнот лежит на столе"
+    )
+    assert fake.calls[1][0] == SYSTEM_PROMPT
+    entry = read_journal()[0]
+    assert entry["queries"] == [*email_windows(email), rewrite]
+    selected_texts = [
+        item["text"]
+        for item in entry["found"]
+        if item["context_id"] is not None
+    ]
+    assert selected_texts
+    assert question_from_prompt(fake.calls[1][1]) == select_fallback_question(
+        email, "\n".join(selected_texts)
+    )
+    assert entry["answer"] == response.text
+
+
+def test_answer_question_bm25_rewrite_recomputes_fallback_from_final_selection():
+    sentence = "Красный блокнот лежит на большом столе в комнате."
+    email = long_email_without_requests(sentence)
+    base = (
+        len(SYSTEM_PROMPT.encode("utf-8"))
+        + len("Вопрос:\n".encode())
+        + QUESTION_MAX_BYTES
+        + len("\n\nФрагменты:\n".encode())
+    )
+    max_text_bytes = MAX_CONTEXT_BYTES - base - len(b"[1] ")
+    prefix = "синяя тумба "
+    rewrite_text = prefix + "x" * (max_text_bytes - len(prefix.encode("utf-8")))
+    assert len(rewrite_text.encode("utf-8")) == max_text_bytes
+    index = [
+        Fragment("rewrite.md", 0, rewrite_text),
+        Fragment("notes.md", 0, sentence.lower()),
+    ]
+    fake = rewrite_fake("синяя тумба", "Ответ.\nИсточники: [1]")
+
+    outcome = asyncio.run(
+        answer_question(email, index, fake, retrieval="bm25-rewrite")
+    )
+
+    assert outcome.status_code == 200
+    assert outcome.body == "Ответ.\n\nИсточники:\nrewrite.md"
+    assert len(fake.calls) == 2
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    assert sentence in fake.calls[0][1]
+    assert fake.calls[1][0] == SYSTEM_PROMPT
+    answer_question_text = question_from_prompt(fake.calls[1][1])
+    assert answer_question_text == select_fallback_question(
+        email, rewrite_text
+    )
+    assert sentence not in answer_question_text
+    assert outcome.queries == [*email_windows(email), "синяя тумба"]
+    assert [item.file for item in outcome.found] == [
+        "rewrite.md",
+        "notes.md",
+    ]
+    assert [item.context_id for item in outcome.found] == [1, None]
+    assert [item.score for item in outcome.found] == pytest.approx(
+        [1 / 61, 1 / 61], rel=1e-12
+    )
+
+
+def test_endpoint_bm25_rewrite_first_call_generation_error_logs_original(
+    monkeypatch, tmp_path
+):
+    email = long_email_without_requests()
+    corpus = make_corpus(
+        tmp_path / "docs", {"notes.md": "красный блокнот лежит на столе"}
+    )
+    fake = FakeLLM(error=GenerationError("секретная причина 127.0.0.1"))
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, email)
+
+    assert response.status_code == 502
+    assert response.text == GENERATION_ERROR_TEXT
+    assert "секретная" not in response.text
+    assert "127.0.0.1" not in response.text
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    entry = read_journal()[0]
+    assert entry["question"] == email
+    assert entry["queries"] == email_windows(email)
+    assert len(entry["found"]) == 1
+    assert entry["found"][0]["file"] == "notes.md"
+    assert entry["found"][0]["context_id"] is None
+    assert entry["answer"] == GENERATION_ERROR_TEXT
+
+
+def test_endpoint_bm25_rewrite_first_call_timeout_logs_original(
+    monkeypatch, tmp_path
+):
+    email = long_email_without_requests()
+    corpus = make_corpus(
+        tmp_path / "docs", {"notes.md": "красный блокнот лежит на столе"}
+    )
+
+    class SlowLLM(FakeLLM):
+        async def generate(self, system: str, user: str) -> str:
+            self.calls.append((system, user))
+            await asyncio.sleep(30)
+            return "не дождёмся"
+
+    fake = SlowLLM()
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.05)
+
+    started = time.monotonic()
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, email)
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 504
+    assert response.text == TIMEOUT_TEXT
+    assert elapsed < 3, "Общий лимит не ждёт 300 секунд"
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    entry = read_journal()[0]
+    assert entry["queries"] == email_windows(email)
+    assert len(entry["found"]) == 1
+    assert entry["found"][0]["file"] == "notes.md"
+    assert entry["found"][0]["context_id"] is None
+    assert entry["answer"] == TIMEOUT_TEXT
+
+
+def test_endpoint_bm25_rewrite_sync_search_exhausting_limit_skips_model(
+    monkeypatch, tmp_path
+):
+    email = long_email_without_requests()
+    corpus = make_corpus(
+        tmp_path / "docs", {"notes.md": "красный блокнот лежит на столе"}
+    )
+    fake = rewrite_fake("синяя тумба", "Ответ.\nИсточники: [1]")
+    original_search = pipeline.search
+    calls = 0
+
+    def slow_first_search(index, queries, retrieval="simple"):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            time.sleep(0.05)
+        return original_search(index, queries, retrieval)
+
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+    monkeypatch.setattr(pipeline, "search", slow_first_search)
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.02)
+
+    started = time.monotonic()
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, email)
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 504
+    assert response.text == TIMEOUT_TEXT
+    assert elapsed < 3
+    assert fake.calls == []
+    entry = read_journal()[0]
+    assert entry["queries"] == email_windows(email)
+    assert len(entry["found"]) == 1
+    assert entry["found"][0]["file"] == "notes.md"
+    assert entry["found"][0]["context_id"] is None
+    assert entry["answer"] == TIMEOUT_TEXT
+
+
+@pytest.mark.parametrize("advance_point", ["generation", "validation"])
+def test_endpoint_bm25_rewrite_overrun_after_rewrite_uses_original_bm25(
+    monkeypatch, tmp_path, advance_point
+):
+    corpus = make_corpus(tmp_path / "docs", {"orig.md": "архив"})
+    question = "архив"
+    clock = FakeClock()
+
+    class AdvancingRewriteLLM(FakeLLM):
+        async def generate(self, system: str, user: str) -> str:
+            self.calls.append((system, user))
+            if advance_point == "generation":
+                clock.now = 20.0
+            return "комета"
+
+    original_validate = pipeline.validate_rewrite
+
+    def advancing_validate(raw, queries):
+        result = original_validate(raw, queries)
+        if advance_point == "validation":
+            clock.now = 20.0
+        return result
+
+    fake = AdvancingRewriteLLM()
+    original_search = pipeline.search
+    queries_seen: list[list[str]] = []
+
+    def counting_search(index, queries, retrieval="simple"):
+        queries_seen.append(list(queries))
+        return original_search(index, queries, retrieval)
+
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 10.0)
+    monkeypatch.setattr(pipeline, "time", clock)
+    monkeypatch.setattr(pipeline, "search", counting_search)
+    monkeypatch.setattr(pipeline, "validate_rewrite", advancing_validate)
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 504
+    assert response.text == TIMEOUT_TEXT
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    assert queries_seen == [[question]]
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    assert len(entry["found"]) == 1
+    found = entry["found"][0]
+    assert found["file"] == "orig.md"
+    assert found["score"] == pytest.approx(0.28768207245178085, rel=1e-9)
+    assert found["context_id"] is None
+    assert entry["answer"] == TIMEOUT_TEXT
+
+
+def test_endpoint_bm25_rewrite_overrun_after_answer_keeps_context_ids(
+    monkeypatch, tmp_path
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "архив"})
+    question = "архив"
+    rewrite = "комета"
+    clock = FakeClock()
+
+    class AdvancingAnswerLLM(FakeLLM):
+        async def generate(self, system: str, user: str) -> str:
+            self.calls.append((system, user))
+            if system == REWRITE_SYSTEM_PROMPT:
+                return rewrite
+            clock.now = 20.0
+            return "Ответ.\nИсточники: [1]"
+
+    fake = AdvancingAnswerLLM()
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 10.0)
+    monkeypatch.setattr(pipeline, "time", clock)
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 504
+    assert response.text == TIMEOUT_TEXT
+    assert len(fake.calls) == 2
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    assert fake.calls[1][0] == SYSTEM_PROMPT
+    entry = read_journal()[0]
+    assert entry["queries"] == [question, rewrite]
+    assert len(entry["found"]) == 1
+    found = entry["found"][0]
+    assert found["file"] == "guide.md"
+    assert found["score"] == pytest.approx(1 / 61, rel=1e-12)
+    assert found["context_id"] == 1
+    assert entry["answer"] == TIMEOUT_TEXT
+
+
+def test_endpoint_bm25_rewrite_total_timeout_includes_both_calls(
+    monkeypatch, tmp_path
+):
+    fragment_text = "Вместимость зала — 80 мест."
+    corpus = make_corpus(tmp_path / "docs", {"hall.md": fragment_text})
+    question = "Сколько посетителей поместится?"
+
+    class SlowSecondLLM(FakeLLM):
+        async def generate(self, system: str, user: str) -> str:
+            self.calls.append((system, user))
+            if system == REWRITE_SYSTEM_PROMPT:
+                return "вместимость зала"
+            await asyncio.sleep(30)
+            return "не дождёмся"
+
+    fake = SlowSecondLLM()
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.05)
+
+    started = time.monotonic()
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, question)
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 504
+    assert response.text == TIMEOUT_TEXT
+    assert elapsed < 3
+    assert len(fake.calls) == 2
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    assert fake.calls[1][0] == SYSTEM_PROMPT
+    entry = read_journal()[0]
+    assert entry["queries"] == [question, "вместимость зала"]
+    assert len(entry["found"]) == 1
+    assert entry["found"][0]["file"] == "hall.md"
+    assert entry["found"][0]["context_id"] == 1
+    assert entry["answer"] == TIMEOUT_TEXT
+
+
+def test_endpoint_bm25_rewrite_answer_generation_error_keeps_calls(
+    monkeypatch, tmp_path
+):
+    fragment_text = "Вместимость зала — 80 мест."
+    corpus = make_corpus(tmp_path / "docs", {"hall.md": fragment_text})
+    question = "Сколько посетителей поместится?"
+
+    def respond(system: str, user: str) -> str:
+        if system == REWRITE_SYSTEM_PROMPT:
+            return "вместимость зала"
+        raise GenerationError("секретная причина")
+
+    fake = FakeLLM(respond)
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 502
+    assert response.text == GENERATION_ERROR_TEXT
+    assert len(fake.calls) == 2
+    entry = read_journal()[0]
+    assert entry["queries"] == [question, "вместимость зала"]
+    assert entry["found"][0]["file"] == "hall.md"
+    assert entry["found"][0]["context_id"] == 1
+    assert entry["answer"] == GENERATION_ERROR_TEXT
+
+
+@pytest.mark.parametrize("retrieval", ["simple", "bm25"])
+def test_endpoint_old_modes_do_not_call_rewrite(
+    monkeypatch, tmp_path, retrieval
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка Абсцисса"})
+    fake = FakeLLM("Ответ.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", retrieval)
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "кошка")
+
+    assert response.status_code == 200
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == SYSTEM_PROMPT
+    assert read_journal()[0]["queries"] == ["кошка"]
 
 
 def test_endpoint_no_match_returns_refusal_without_model_and_logs(
