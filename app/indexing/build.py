@@ -1,4 +1,4 @@
-"""Загрузка корпуса и нарезка документов на перекрывающиеся фрагменты.
+"""Загрузка корпуса и нарезка документов окнами или по структуре текста.
 
 Индекс — снимок в памяти процесса: файлы читаются целиком при каждом запуске,
 текст не нормализуется, фрагменты хранятся вместе с путём от корня корпуса.
@@ -8,11 +8,17 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterator
 from dataclasses import dataclass
 from operator import itemgetter
 from os import scandir
 from pathlib import Path
+from typing import get_args
+
+from app.config import Retrieval
+from app.indexing import chunks
+
+CHUNK_SIZE = chunks.CHUNK_SIZE
+CHUNK_STEP = chunks.CHUNK_STEP
 
 # Журнал uvicorn уже настроен обработчиком в контейнере, поэтому строка об
 # индексации видна в `docker compose logs app` при штатных настройках.
@@ -22,8 +28,6 @@ LOGGER = logging.getLogger("uvicorn.error")
 CORPUS_DIR = Path(__file__).resolve().parent.parent.parent / "docs"
 
 SUPPORTED_SUFFIXES = frozenset({".md", ".txt", ".csv", ".json", ".yaml"})
-CHUNK_SIZE = 1200
-CHUNK_STEP = 1000
 
 ROOT_MISSING_ERROR = "Корень индексации отсутствует"
 ROOT_ERROR = "Корень индексации должен быть обычным каталогом, не ссылкой"
@@ -46,12 +50,15 @@ class Fragment:
     text: str
 
 
-def build_index(root: Path) -> list[Fragment]:
+def build_index(root: Path, retrieval: Retrieval = "simple") -> list[Fragment]:
     """Прочитать корпус и вернуть фрагменты по пути и позиции.
 
+    Кроме режима `bm25-chunks`, используется прежняя нарезка окнами.
     Любая ошибка обхода, чтения или декодирования, как и пустой результат,
     прерывает построение через IndexingError с указанием пути.
     """
+    if retrieval not in get_args(Retrieval):
+        raise ValueError(f"Неизвестный режим поиска: {retrieval}")
     started = time.monotonic()
     root = Path(root)
     _check_root(root)
@@ -63,7 +70,15 @@ def build_index(root: Path) -> list[Fragment]:
         if not text.strip():
             continue
         documents += 1
-        fragments.extend(_split(relative_path, text))
+        pieces = (
+            chunks.structured_windows(relative_path, text)
+            if retrieval == "bm25-chunks"
+            else chunks.windows(text)
+        )
+        fragments.extend(
+            Fragment(relative_path, start, fragment_text)
+            for start, fragment_text in pieces
+        )
 
     if not fragments:
         raise IndexingError(f"{EMPTY_INDEX_ERROR}: {root}")
@@ -121,16 +136,6 @@ def _read_text(path: Path) -> str:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         raise IndexingError(f"{DECODE_ERROR}: {path}") from None
-
-
-def _split(relative_path: str, text: str) -> Iterator[Fragment]:
-    """Нарезать текст окнами по 1 200 символов со сдвигом 1 000 от начала."""
-    start = 0
-    while True:
-        yield Fragment(relative_path, start, text[start : start + CHUNK_SIZE])
-        if start + CHUNK_SIZE >= len(text):
-            return
-        start += CHUNK_STEP
 
 
 def _detail(error: OSError) -> str:

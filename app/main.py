@@ -28,7 +28,7 @@ JOURNAL_ERROR_TEXT = "Не удалось сохранить запрос в ж�
 async def lifespan(app: FastAPI):
     settings = Settings.model_validate(os.environ)
     app.state.settings = settings
-    app.state.index = build_index(CORPUS_DIR)
+    app.state.index = build_index(CORPUS_DIR, retrieval=settings.retrieval)
     app.state.llm = LLMClient(
         base_url=str(settings.llm_base_url), model=settings.llm_model
     )

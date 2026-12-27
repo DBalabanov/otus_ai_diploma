@@ -672,6 +672,47 @@ def test_endpoint_bm25_orders_rare_term_first_and_logs_scores(
     assert all(type(score) is float for score in scores)
 
 
+def test_endpoint_bm25_chunks_uses_structured_fragments_and_journal(
+    monkeypatch, tmp_path
+):
+    first = "ф" * 699 + "\n"
+    second = "кошка Абсцисса " + "ж" * (
+        599 - len("кошка Абсцисса ")
+    ) + "\n"
+    third = "т" * 299 + "\n"
+    expected = second + third
+    assert [len(first), len(second), len(third)] == [700, 600, 300]
+    corpus = make_corpus(
+        tmp_path / "docs", {"guide.csv": first + second + third}
+    )
+    fake = FakeLLM("Ответ.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", "bm25-chunks")
+
+    with running_client(monkeypatch, fake, corpus) as client:
+        response = post_question(client, "кошка Абсцисса")
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nguide.csv"
+    assert len(fake.calls) == 1
+    system, user = fake.calls[0]
+    assert expected in user
+    assert total_bytes(system, user) <= MAX_CONTEXT_BYTES
+    entries = read_journal()
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["question"] == "кошка Абсцисса"
+    assert entry["queries"] == ["кошка Абсцисса"]
+    assert entry["answer"] == response.text
+    assert len(entry["found"]) == 1
+    found = entry["found"][0]
+    assert found["file"] == "guide.csv"
+    assert found["start"] == 700
+    assert found["text"] == expected
+    assert type(found["score"]) is float
+    assert found["score"] > 0
+    assert found["context_id"] == 1
+
+
 def test_endpoint_bm25_no_match_refuses_without_model(
     monkeypatch, tmp_path
 ):

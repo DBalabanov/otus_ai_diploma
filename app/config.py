@@ -2,7 +2,7 @@ from typing import Literal
 
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 
-Retrieval = Literal["simple", "bm25"]
+Retrieval = Literal["simple", "bm25", "bm25-chunks"]
 
 
 class Settings(BaseModel):

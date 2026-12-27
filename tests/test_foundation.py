@@ -29,6 +29,12 @@ def test_bm25_retrieval_from_env(monkeypatch):
         assert app.state.settings.retrieval == "bm25"
 
 
+def test_bm25_chunks_retrieval_from_env(monkeypatch):
+    monkeypatch.setenv("RETRIEVAL", "bm25-chunks")
+    with TestClient(app):
+        assert app.state.settings.retrieval == "bm25-chunks"
+
+
 def test_settings_from_env(monkeypatch):
     url = "http://host.docker.internal:11500/v1"
     monkeypatch.setenv("LLM_BASE_URL", url)

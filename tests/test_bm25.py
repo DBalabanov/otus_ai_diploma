@@ -218,3 +218,42 @@ def test_bm25_sum_is_independent_of_query_term_order():
 
     assert [item.score for item in first] == [item.score for item in reordered]
     assert [item.score for item in first] == [item.score for item in repeated]
+
+
+def test_bm25_chunks_matches_bm25_on_same_fragments():
+    index = [
+        Fragment("a.md", 0, "архив кошка кошка"),
+        Fragment("a.md", 1000, "архив"),
+        Fragment("b.md", 0, "комета обсерватория"),
+        Fragment("c.md", 0, "ёжик"),
+    ]
+    queries = ["архив кошка", "комета", "ЕЖИК обсерватория", "!!?"]
+
+    bm25 = search(index, queries, retrieval="bm25")
+    chunks = search(index, queries, retrieval="bm25-chunks")
+
+    assert bm25
+    assert chunks == bm25
+
+
+def test_bm25_chunks_counts_fragment_statistics_once(monkeypatch):
+    index = [
+        Fragment("a.md", 0, "архив кошка"),
+        Fragment("b.md", 0, "архив комета"),
+    ]
+    fragment_texts = {fragment.text for fragment in index}
+    tokenized: list[str] = []
+    original = search_module.tokenize
+
+    def counting_tokenize(text):
+        tokenized.append(text)
+        return original(text)
+
+    monkeypatch.setattr(search_module, "tokenize", counting_tokenize)
+
+    found = search(index, ["архив", "комета"], retrieval="bm25-chunks")
+
+    assert Counter(
+        text for text in tokenized if text in fragment_texts
+    ) == Counter(fragment.text for fragment in index)
+    assert [item.file for item in found] == ["b.md", "a.md"]

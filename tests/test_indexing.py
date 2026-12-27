@@ -319,6 +319,63 @@ def test_startup_builds_index_and_serves_ready(tmp_path, monkeypatch, caplog):
     assert "мс" in message, "Время построения указано с точностью до миллисекунд"
 
 
+def test_bm25_chunks_startup_builds_structural_index_and_updates(
+    tmp_path, monkeypatch, caplog
+):
+    first = "а" * 699 + "\n"
+    second = "б" * 599 + "\n"
+    third = "в" * 299 + "\n"
+    text = first + second + third
+    corpus = make_corpus(tmp_path / "docs", {"table.csv": text})
+    monkeypatch.setattr(main, "CORPUS_DIR", corpus)
+    monkeypatch.setenv("RETRIEVAL", "bm25-chunks")
+
+    with caplog.at_level(logging.INFO), TestClient(main.app) as client:
+        assert client.get("/ready").text == "ok"
+
+    assert [(fragment.start, fragment.text) for fragment in main.app.state.index] == [
+        (0, first),
+        (700, second + third),
+    ]
+    assert main.app.state.index == build_index(
+        corpus, retrieval="bm25-chunks"
+    )
+    assert main.app.state.index != build_index(corpus, retrieval="bm25")
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "uvicorn.error" and "Индексация" in record.getMessage()
+    ]
+    assert len(messages) == 1
+    assert "документов 1" in messages[0]
+    assert "фрагментов 2" in messages[0]
+
+    (corpus / "table.csv").write_text(
+        "новая версия\n", encoding="utf-8", newline=""
+    )
+    with TestClient(main.app) as client:
+        assert client.get("/ready").text == "ok"
+
+    assert documents_of(main.app.state.index) == {
+        "table.csv": "новая версия\n"
+    }
+
+
+def test_simple_and_bm25_keep_window_index_like_default(tmp_path):
+    text = "  строка с отступом\r\nстрока без отступа\n" * 80 + "  хвост  "
+    corpus = make_corpus(tmp_path / "docs", {"long.txt": text})
+
+    default = build_index(corpus)
+    simple = build_index(corpus, retrieval="simple")
+    bm25 = build_index(corpus, retrieval="bm25")
+
+    assert default == simple == bm25
+    assert [fragment.start for fragment in default] == list(
+        range(0, len(text), CHUNK_STEP)
+    )
+    assert build_index(corpus, retrieval="bm25-chunks") != default
+
+
 def test_repeated_startup_sees_edits_additions_and_deletions(tmp_path, monkeypatch):
     corpus = make_corpus(
         tmp_path / "docs", {"keep.md": "старая версия", "drop.md": "удаляемый документ"}
