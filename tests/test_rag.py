@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
 from app import main
-from app.generation.client import GenerationError
+from app.generation.client import MAX_TOKENS, GenerationError, LLMClient
 from app.indexing.build import Fragment
 from app.rag import journal, pipeline
 from app.rag.answer import REFUSAL_TEXT, InvalidAnswerError, format_answer
@@ -60,10 +62,14 @@ class FakeLLM:
         self.answer = answer
         self.error = error
         self.calls: list[tuple[str, str]] = []
+        self.max_tokens: list[int] = []
         self.closed = False
 
-    async def generate(self, system: str, user: str) -> str:
+    async def generate(
+        self, system: str, user: str, *, max_tokens: int = MAX_TOKENS
+    ) -> str:
         self.calls.append((system, user))
+        self.max_tokens.append(max_tokens)
         if self.error is not None:
             raise self.error
         if callable(self.answer):
@@ -72,6 +78,41 @@ class FakeLLM:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+def fallback_messages(caplog) -> list[str]:
+    prefix = pipeline.FALLBACK_LOG_MESSAGE.split("%s", 1)[0]
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "uvicorn.error"
+        and record.getMessage().startswith(prefix)
+    ]
+
+
+def fallback_message(reason: str) -> str:
+    return pipeline.FALLBACK_LOG_MESSAGE % reason
+
+
+ANSWER_TEXT = "Ответ.\nИсточники: [1]"
+
+
+def chat_response(
+    content: str = ANSWER_TEXT,
+    finish_reason: str = "stop",
+) -> httpx2.Response:
+    return httpx2.Response(
+        200,
+        json={
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": finish_reason,
+                }
+            ]
+        },
+    )
 
 
 class FakeClock:
@@ -730,7 +771,7 @@ def test_endpoint_bm25_no_match_refuses_without_model(
 
 
 def test_endpoint_bm25_rewrite_finds_fact_by_second_query_and_logs_both_calls(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, caplog
 ):
     fragment_text = "Вместимость зала — 80 мест."
     corpus = make_corpus(tmp_path / "docs", {"hall.md": fragment_text})
@@ -739,12 +780,16 @@ def test_endpoint_bm25_rewrite_finds_fact_by_second_query_and_logs_both_calls(
     fake = rewrite_fake(rewrite, "80 посетителей.\nИсточники: [1]")
     monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
 
-    with running_client(monkeypatch, fake, corpus) as client:
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
         response = post_question(client, question)
 
     assert response.status_code == 200
     assert response.text == "80 посетителей.\n\nИсточники:\nhall.md"
     assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
+    assert fallback_messages(caplog) == []
     rewrite_system, rewrite_user = fake.calls[0]
     assert rewrite_system == REWRITE_SYSTEM_PROMPT
     assert rewrite_system != SYSTEM_PROMPT
@@ -794,19 +839,22 @@ def test_endpoint_bm25_rewrite_empty_final_result_refuses_without_answer_call(
 
 
 def test_endpoint_bm25_rewrite_punctuation_question_skips_model(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, caplog
 ):
     corpus = make_corpus(tmp_path / "docs", {"guide.md": "текст"})
     fake = rewrite_fake("не важно")
     monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
     question = "!!! ??? ..."
 
-    with running_client(monkeypatch, fake, corpus) as client:
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
         response = post_question(client, question)
 
     assert response.status_code == 200
     assert response.text == REFUSAL_TEXT
     assert fake.calls == []
+    assert fallback_messages(caplog) == [], "Штатный пропуск не пишет возврат"
     entry = read_journal()[0]
     assert entry["queries"] == [question]
     assert entry["found"] == []
@@ -833,19 +881,22 @@ def test_endpoint_bm25_rewrite_punctuation_question_skips_model(
     ],
 )
 def test_endpoint_bm25_rewrite_invalid_result_keeps_original_bm25(
-    monkeypatch, tmp_path, rewrite
+    monkeypatch, tmp_path, rewrite, caplog
 ):
     corpus = make_corpus(tmp_path / "docs", {"guide.md": "архив"})
     question = "архив"
     fake = rewrite_fake(rewrite, "Ответ.\nИсточники: [1]")
     monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
 
-    with running_client(monkeypatch, fake, corpus) as client:
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
         response = post_question(client, question)
 
     assert response.status_code == 200
     assert response.text == "Ответ.\n\nИсточники:\nguide.md"
     assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
     assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
     assert fake.calls[1][0] == SYSTEM_PROMPT
     entry = read_journal()[0]
@@ -856,6 +907,10 @@ def test_endpoint_bm25_rewrite_invalid_result_keeps_original_bm25(
     assert found["score"] == pytest.approx(0.28768207245178085, rel=1e-9)
     assert found["context_id"] == 1
     assert entry["answer"] == response.text
+    messages = fallback_messages(caplog)
+    assert messages == [fallback_message(pipeline.FALLBACK_REASON_VALIDATION)]
+    for leak in (question, rewrite, "Ответ", "guide.md"):
+        assert leak not in messages[0]
 
 
 def test_endpoint_bm25_rewrite_accepts_exactly_512_bytes_cyrillic(
@@ -1029,67 +1084,106 @@ def test_answer_question_bm25_rewrite_recomputes_fallback_from_final_selection()
 
 
 def test_endpoint_bm25_rewrite_first_call_generation_error_logs_original(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, caplog
 ):
     email = long_email_without_requests()
     corpus = make_corpus(
         tmp_path / "docs", {"notes.md": "красный блокнот лежит на столе"}
     )
-    fake = FakeLLM(error=GenerationError("секретная причина 127.0.0.1"))
-    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
 
-    with running_client(monkeypatch, fake, corpus) as client:
+    def respond(system: str, user: str) -> str:
+        if system == REWRITE_SYSTEM_PROMPT:
+            raise GenerationError("секретная причина 127.0.0.1")
+        return "Ответ.\nИсточники: [1]"
+
+    fake = FakeLLM(respond)
+    original_search = pipeline.search
+    queries_seen: list[list[str]] = []
+
+    def counting_search(index, queries, retrieval="simple"):
+        queries_seen.append(list(queries))
+        return original_search(index, queries, retrieval)
+
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+    monkeypatch.setattr(pipeline, "search", counting_search)
+
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
         response = post_question(client, email)
 
-    assert response.status_code == 502
-    assert response.text == GENERATION_ERROR_TEXT
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nnotes.md"
     assert "секретная" not in response.text
     assert "127.0.0.1" not in response.text
-    assert len(fake.calls) == 1
-    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
+    assert [system for system, _ in fake.calls] == [
+        REWRITE_SYSTEM_PROMPT,
+        SYSTEM_PROMPT,
+    ]
+    assert queries_seen == [email_windows(email)], "Повторного поиска нет"
     entry = read_journal()[0]
     assert entry["question"] == email
     assert entry["queries"] == email_windows(email)
     assert len(entry["found"]) == 1
     assert entry["found"][0]["file"] == "notes.md"
-    assert entry["found"][0]["context_id"] is None
-    assert entry["answer"] == GENERATION_ERROR_TEXT
+    assert entry["found"][0]["context_id"] == 1
+    assert entry["answer"] == response.text
+    messages = fallback_messages(caplog)
+    assert messages == [fallback_message(pipeline.FALLBACK_REASON_GENERATION)]
+    assert "секретная" not in messages[0]
+    assert "127.0.0.1" not in messages[0]
 
 
-def test_endpoint_bm25_rewrite_first_call_timeout_logs_original(
-    monkeypatch, tmp_path
+def test_endpoint_bm25_rewrite_local_timeout_falls_back_to_bm25(
+    monkeypatch, tmp_path, caplog
 ):
     email = long_email_without_requests()
     corpus = make_corpus(
         tmp_path / "docs", {"notes.md": "красный блокнот лежит на столе"}
     )
 
-    class SlowLLM(FakeLLM):
-        async def generate(self, system: str, user: str) -> str:
+    class SlowRewriteLLM(FakeLLM):
+        async def generate(
+            self, system: str, user: str, *, max_tokens: int = MAX_TOKENS
+        ) -> str:
             self.calls.append((system, user))
-            await asyncio.sleep(30)
-            return "не дождёмся"
+            self.max_tokens.append(max_tokens)
+            if system == REWRITE_SYSTEM_PROMPT:
+                await asyncio.sleep(30)
+                return "не дождёмся"
+            return "Ответ.\nИсточники: [1]"
 
-    fake = SlowLLM()
+    fake = SlowRewriteLLM()
     monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
-    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(pipeline, "GENERATION_TIMEOUT_SECONDS", 0.1)
 
     started = time.monotonic()
-    with running_client(monkeypatch, fake, corpus) as client:
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
         response = post_question(client, email)
     elapsed = time.monotonic() - started
 
-    assert response.status_code == 504
-    assert response.text == TIMEOUT_TEXT
-    assert elapsed < 3, "Общий лимит не ждёт 300 секунд"
-    assert len(fake.calls) == 1
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nnotes.md"
+    assert elapsed < 3, "Локальный таймаут не ждёт 30 секунд"
+    assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
     assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    assert fake.calls[1][0] == SYSTEM_PROMPT
     entry = read_journal()[0]
     assert entry["queries"] == email_windows(email)
     assert len(entry["found"]) == 1
     assert entry["found"][0]["file"] == "notes.md"
-    assert entry["found"][0]["context_id"] is None
-    assert entry["answer"] == TIMEOUT_TEXT
+    assert entry["found"][0]["context_id"] == 1
+    assert entry["answer"] == response.text
+    messages = fallback_messages(caplog)
+    assert messages == [fallback_message(pipeline.FALLBACK_REASON_TIME_TIMEOUT)]
+    for leak in (email, "красный блокнот", "Ответ", "notes.md"):
+        assert leak not in messages[0]
 
 
 def test_endpoint_bm25_rewrite_sync_search_exhausting_limit_skips_model(
@@ -1133,15 +1227,18 @@ def test_endpoint_bm25_rewrite_sync_search_exhausting_limit_skips_model(
 
 @pytest.mark.parametrize("advance_point", ["generation", "validation"])
 def test_endpoint_bm25_rewrite_overrun_after_rewrite_uses_original_bm25(
-    monkeypatch, tmp_path, advance_point
+    monkeypatch, tmp_path, advance_point, caplog
 ):
     corpus = make_corpus(tmp_path / "docs", {"orig.md": "архив"})
     question = "архив"
     clock = FakeClock()
 
     class AdvancingRewriteLLM(FakeLLM):
-        async def generate(self, system: str, user: str) -> str:
+        async def generate(
+            self, system: str, user: str, *, max_tokens: int = MAX_TOKENS
+        ) -> str:
             self.calls.append((system, user))
+            self.max_tokens.append(max_tokens)
             if advance_point == "generation":
                 clock.now = 20.0
             return "комета"
@@ -1164,11 +1261,14 @@ def test_endpoint_bm25_rewrite_overrun_after_rewrite_uses_original_bm25(
 
     monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
     monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 10.0)
+    monkeypatch.setattr(pipeline, "GENERATION_TIMEOUT_SECONDS", 0.0)
     monkeypatch.setattr(pipeline, "time", clock)
     monkeypatch.setattr(pipeline, "search", counting_search)
     monkeypatch.setattr(pipeline, "validate_rewrite", advancing_validate)
 
-    with running_client(monkeypatch, fake, corpus) as client:
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
         response = post_question(client, question)
 
     assert response.status_code == 504
@@ -1176,6 +1276,7 @@ def test_endpoint_bm25_rewrite_overrun_after_rewrite_uses_original_bm25(
     assert len(fake.calls) == 1
     assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
     assert queries_seen == [[question]]
+    assert fallback_messages(caplog) == [], "При общем таймауте возврата нет"
     entry = read_journal()[0]
     assert entry["queries"] == [question]
     assert len(entry["found"]) == 1
@@ -1195,8 +1296,11 @@ def test_endpoint_bm25_rewrite_overrun_after_answer_keeps_context_ids(
     clock = FakeClock()
 
     class AdvancingAnswerLLM(FakeLLM):
-        async def generate(self, system: str, user: str) -> str:
+        async def generate(
+            self, system: str, user: str, *, max_tokens: int = MAX_TOKENS
+        ) -> str:
             self.calls.append((system, user))
+            self.max_tokens.append(max_tokens)
             if system == REWRITE_SYSTEM_PROMPT:
                 return rewrite
             clock.now = 20.0
@@ -1205,6 +1309,7 @@ def test_endpoint_bm25_rewrite_overrun_after_answer_keeps_context_ids(
     fake = AdvancingAnswerLLM()
     monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
     monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 10.0)
+    monkeypatch.setattr(pipeline, "GENERATION_TIMEOUT_SECONDS", 0.0)
     monkeypatch.setattr(pipeline, "time", clock)
 
     with running_client(monkeypatch, fake, corpus) as client:
@@ -1233,8 +1338,11 @@ def test_endpoint_bm25_rewrite_total_timeout_includes_both_calls(
     question = "Сколько посетителей поместится?"
 
     class SlowSecondLLM(FakeLLM):
-        async def generate(self, system: str, user: str) -> str:
+        async def generate(
+            self, system: str, user: str, *, max_tokens: int = MAX_TOKENS
+        ) -> str:
             self.calls.append((system, user))
+            self.max_tokens.append(max_tokens)
             if system == REWRITE_SYSTEM_PROMPT:
                 return "вместимость зала"
             await asyncio.sleep(30)
@@ -1243,6 +1351,7 @@ def test_endpoint_bm25_rewrite_total_timeout_includes_both_calls(
     fake = SlowSecondLLM()
     monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
     monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(pipeline, "GENERATION_TIMEOUT_SECONDS", 0.01)
 
     started = time.monotonic()
     with running_client(monkeypatch, fake, corpus) as client:
@@ -1284,11 +1393,352 @@ def test_endpoint_bm25_rewrite_answer_generation_error_keeps_calls(
     assert response.status_code == 502
     assert response.text == GENERATION_ERROR_TEXT
     assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
     entry = read_journal()[0]
     assert entry["queries"] == [question, "вместимость зала"]
     assert entry["found"][0]["file"] == "hall.md"
     assert entry["found"][0]["context_id"] == 1
     assert entry["answer"] == GENERATION_ERROR_TEXT
+
+
+def test_endpoint_bm25_rewrite_both_calls_fail_is_502(
+    monkeypatch, tmp_path, caplog
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "архив"})
+    question = "архив"
+    fake = FakeLLM(error=GenerationError("секретная причина 127.0.0.1"))
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 502
+    assert response.text == GENERATION_ERROR_TEXT
+    assert "секретная" not in response.text
+    assert "127.0.0.1" not in response.text
+    assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
+    assert [system for system, _ in fake.calls] == [
+        REWRITE_SYSTEM_PROMPT,
+        SYSTEM_PROMPT,
+    ]
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    assert len(entry["found"]) == 1
+    assert entry["found"][0]["file"] == "guide.md"
+    assert entry["found"][0]["context_id"] == 1
+    assert entry["answer"] == GENERATION_ERROR_TEXT
+    messages = fallback_messages(caplog)
+    assert messages == [fallback_message(pipeline.FALLBACK_REASON_GENERATION)]
+    assert "секретная" not in messages[0]
+    assert "127.0.0.1" not in messages[0]
+
+
+def test_endpoint_bm25_rewrite_missing_hint_without_context_refuses(
+    monkeypatch, tmp_path, caplog
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "совсем другой текст"})
+    question = "несуществующие слова"
+
+    def respond(system: str, user: str) -> str:
+        if system == REWRITE_SYSTEM_PROMPT:
+            raise GenerationError("секретная причина")
+        raise AssertionError("Вызова для ответа быть не должно")
+
+    fake = FakeLLM(respond)
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == REFUSAL_TEXT
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    assert entry["found"] == []
+    assert entry["answer"] == REFUSAL_TEXT
+    messages = fallback_messages(caplog)
+    assert messages == [fallback_message(pipeline.FALLBACK_REASON_GENERATION)]
+    assert "секретная" not in messages[0]
+
+
+def test_endpoint_bm25_rewrite_fallback_invalid_sources_is_502(
+    monkeypatch, tmp_path, caplog
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "архив"})
+    question = "архив"
+
+    def respond(system: str, user: str) -> str:
+        if system == REWRITE_SYSTEM_PROMPT:
+            raise GenerationError("секретная причина")
+        return "Ответ\nИсточники: [9]"
+
+    fake = FakeLLM(respond)
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 502
+    assert response.text == INVALID_ANSWER_TEXT
+    assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    assert entry["found"][0]["context_id"] == 1
+    assert entry["answer"] == INVALID_ANSWER_TEXT
+    messages = fallback_messages(caplog)
+    assert messages == [fallback_message(pipeline.FALLBACK_REASON_GENERATION)]
+    assert "секретная" not in messages[0]
+
+
+@pytest.mark.parametrize("failure", ["length", "empty", "network"])
+def test_endpoint_bm25_rewrite_warmup_failure_matches_bm25(
+    monkeypatch, tmp_path, failure, caplog
+):
+    fragment_text = "Институт занимается исследованиями космоса."
+    corpus = make_corpus(tmp_path / "docs", {"institute.md": fragment_text})
+    question = "Чем занимается институт?"
+    answer = "Институт занимается наукой.\nИсточники: [1]"
+    requests: list[dict] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if payload["messages"][0]["content"] == REWRITE_SYSTEM_PROMPT:
+            if failure == "length":
+                return chat_response("обрывок подсказки", finish_reason="length")
+            if failure == "empty":
+                return chat_response("   ")
+            raise httpx2.ConnectError("секретная сеть 127.0.0.1:11500")
+        return chat_response(answer)
+
+    original_search = pipeline.search
+    searches: list[list[str]] = []
+
+    def counting_search(index, queries, retrieval="simple"):
+        searches.append(list(queries))
+        return original_search(index, queries, retrieval)
+
+    monkeypatch.setattr(pipeline, "search", counting_search)
+    outcomes = {}
+    with caplog.at_level(logging.INFO):
+        for retrieval in ("bm25-rewrite", "bm25"):
+            requests.clear()
+            searches.clear()
+            caplog.clear()
+            monkeypatch.setenv("RETRIEVAL", retrieval)
+            llm_client = LLMClient(
+                base_url="http://model.local/v1",
+                model="qwen3:8b",
+                transport=httpx2.MockTransport(handler),
+            )
+            with running_client(monkeypatch, llm_client, corpus) as client:
+                response = post_question(client, question)
+            assert searches == [[question]], "Ровно один поиск без повторов"
+            outcomes[retrieval] = (
+                response,
+                list(requests),
+                read_journal()[-1],
+                fallback_messages(caplog),
+            )
+
+    (
+        rewrite_response,
+        rewrite_requests,
+        rewrite_entry,
+        rewrite_logs,
+    ) = outcomes["bm25-rewrite"]
+    bm25_response, bm25_requests, bm25_entry, bm25_logs = outcomes["bm25"]
+    expected_body = "Институт занимается наукой.\n\nИсточники:\ninstitute.md"
+
+    assert rewrite_response.status_code == bm25_response.status_code == 200
+    assert rewrite_response.text == bm25_response.text == expected_body
+    assert len(rewrite_requests) == 2
+    assert [payload["max_tokens"] for payload in rewrite_requests] == [128, 2048]
+    assert rewrite_requests[0]["messages"][0]["content"] == REWRITE_SYSTEM_PROMPT
+    assert rewrite_requests[0]["messages"][1]["content"] == question
+    assert rewrite_requests[1]["messages"][0]["content"] == SYSTEM_PROMPT
+    assert fragment_text in rewrite_requests[1]["messages"][1]["content"]
+    assert "обрывок подсказки" not in rewrite_requests[1]["messages"][1]["content"]
+    assert len(bm25_requests) == 1
+    assert bm25_requests[0]["max_tokens"] == 2048
+    assert bm25_requests[0]["messages"] == rewrite_requests[1]["messages"]
+
+    assert rewrite_entry["queries"] == bm25_entry["queries"] == [question]
+    assert rewrite_entry["found"] == bm25_entry["found"]
+    assert rewrite_entry["answer"] == bm25_entry["answer"] == expected_body
+    assert [item["context_id"] for item in rewrite_entry["found"]] == [1]
+    assert rewrite_entry["found"][0]["file"] == "institute.md"
+    assert "обрывок подсказки" not in json.dumps(
+        rewrite_entry, ensure_ascii=False
+    )
+    assert rewrite_logs == [fallback_message(pipeline.FALLBACK_REASON_GENERATION)]
+    assert bm25_logs == []
+    for leak in (
+        question,
+        fragment_text,
+        "обрывок подсказки",
+        "секретная",
+        "127.0.0.1",
+        "model.local",
+    ):
+        assert leak not in rewrite_logs[0]
+
+
+def test_rewrite_budget_seconds_for_remaining_total():
+    assert pipeline.rewrite_budget_seconds(295.0) == 15.0
+    assert pipeline.rewrite_budget_seconds(280.0) == 10.0
+    assert pipeline.rewrite_budget_seconds(270.0) == 0.0
+    assert pipeline.rewrite_budget_seconds(269.0) == 0.0
+    assert pipeline.rewrite_budget_seconds(0.0) == 0.0
+
+
+def test_endpoint_bm25_rewrite_zero_budget_skips_hint(monkeypatch, tmp_path, caplog):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "архив"})
+    question = "архив"
+    clock = FakeClock()
+    original_search = pipeline.search
+    searches: list[list[str]] = []
+
+    def advancing_search(index, queries, retrieval="simple"):
+        searches.append(list(queries))
+        result = original_search(index, queries, retrieval)
+        clock.now = 25.0
+        return result
+
+    fake = rewrite_fake("комета", "Ответ.\nИсточники: [1]")
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+    monkeypatch.setattr(pipeline, "time", clock)
+    monkeypatch.setattr(pipeline, "search", advancing_search)
+
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nguide.md"
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == SYSTEM_PROMPT
+    assert fake.max_tokens == [2048]
+    assert searches == [[question]], "Второго поиска нет"
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    assert entry["found"][0]["file"] == "guide.md"
+    assert entry["found"][0]["score"] == pytest.approx(
+        0.28768207245178085, rel=1e-9
+    )
+    assert entry["found"][0]["context_id"] == 1
+    assert entry["answer"] == response.text
+    messages = fallback_messages(caplog)
+    assert messages == [fallback_message(pipeline.FALLBACK_REASON_TIME_SKIP)]
+    for leak in (question, "комета", "Ответ", "guide.md"):
+        assert leak not in messages[0]
+
+
+def test_endpoint_bm25_rewrite_late_return_without_yield_falls_back(
+    monkeypatch, tmp_path, caplog
+):
+    corpus = make_corpus(tmp_path / "docs", {"guide.md": "архив"})
+    question = "архив"
+    clock = FakeClock()
+    original_search = pipeline.search
+    searches: list[list[str]] = []
+
+    def counting_search(index, queries, retrieval="simple"):
+        searches.append(list(queries))
+        return original_search(index, queries, retrieval)
+
+    class LateRewriteLLM(FakeLLM):
+        async def generate(
+            self, system: str, user: str, *, max_tokens: int = MAX_TOKENS
+        ) -> str:
+            self.calls.append((system, user))
+            self.max_tokens.append(max_tokens)
+            if system == REWRITE_SYSTEM_PROMPT:
+                clock.now = 10.0
+                return "комета"
+            return "Ответ.\nИсточники: [1]"
+
+    fake = LateRewriteLLM()
+    monkeypatch.setenv("RETRIEVAL", "bm25-rewrite")
+    monkeypatch.setattr(pipeline, "PROCESSING_TIMEOUT_SECONDS", 100.0)
+    monkeypatch.setattr(pipeline, "GENERATION_TIMEOUT_SECONDS", 90.0)
+    monkeypatch.setattr(pipeline, "time", clock)
+    monkeypatch.setattr(pipeline, "search", counting_search)
+
+    with caplog.at_level(logging.INFO), running_client(
+        monkeypatch, fake, corpus
+    ) as client:
+        response = post_question(client, question)
+
+    assert response.status_code == 200
+    assert response.text == "Ответ.\n\nИсточники:\nguide.md"
+    assert len(fake.calls) == 2
+    assert fake.max_tokens == [128, 2048]
+    assert searches == [[question]], "Поздняя подсказка не запускает второй поиск"
+    entry = read_journal()[0]
+    assert entry["queries"] == [question]
+    assert entry["found"][0]["file"] == "guide.md"
+    assert entry["found"][0]["context_id"] == 1
+    assert entry["answer"] == response.text
+    messages = fallback_messages(caplog)
+    assert messages == [fallback_message(pipeline.FALLBACK_REASON_TIME_TIMEOUT)]
+
+
+def test_bm25_rewrite_external_cancellation_propagates(monkeypatch, caplog):
+    started = asyncio.Event()
+
+    class BlockingLLM(FakeLLM):
+        async def generate(
+            self, system: str, user: str, *, max_tokens: int = MAX_TOKENS
+        ) -> str:
+            self.calls.append((system, user))
+            self.max_tokens.append(max_tokens)
+            started.set()
+            await asyncio.sleep(30)
+            return "комета"
+
+    fake = BlockingLLM()
+    original_search = pipeline.search
+    searches: list[list[str]] = []
+
+    def counting_search(index, queries, retrieval="simple"):
+        searches.append(list(queries))
+        return original_search(index, queries, retrieval)
+
+    monkeypatch.setattr(pipeline, "search", counting_search)
+
+    async def scenario():
+        task = asyncio.create_task(
+            answer_question(
+                "архив",
+                [Fragment("guide.md", 0, "архив")],
+                fake,
+                retrieval="bm25-rewrite",
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(scenario())
+
+    assert len(fake.calls) == 1
+    assert fake.calls[0][0] == REWRITE_SYSTEM_PROMPT
+    assert searches == [["архив"]]
+    assert fallback_messages(caplog) == []
 
 
 @pytest.mark.parametrize("retrieval", ["simple", "bm25"])
@@ -1490,8 +1940,11 @@ def test_endpoint_total_timeout_is_504_and_logged(monkeypatch, tmp_path):
     corpus = make_corpus(tmp_path / "docs", {"guide.md": "кошка Абсцисса"})
 
     class SlowLLM(FakeLLM):
-        async def generate(self, system: str, user: str) -> str:
+        async def generate(
+            self, system: str, user: str, *, max_tokens: int = MAX_TOKENS
+        ) -> str:
             self.calls.append((system, user))
+            self.max_tokens.append(max_tokens)
             await asyncio.sleep(30)
             return "не дождёмся"
 

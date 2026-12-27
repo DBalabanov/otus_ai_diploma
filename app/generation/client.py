@@ -53,7 +53,13 @@ class LLMClient:
     def is_closed(self) -> bool:
         return self._client.is_closed
 
-    async def generate(self, system: str, user: str) -> str:
+    async def generate(
+        self,
+        system: str,
+        user: str,
+        *,
+        max_tokens: int = MAX_TOKENS,
+    ) -> str:
         """Вернуть текст ответа модели без краевых пробелов или GenerationError."""
         payload = {
             "model": self._model,
@@ -63,7 +69,7 @@ class LLMClient:
             ],
             "stream": False,
             "temperature": 0,
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": max_tokens,
             "reasoning_effort": REASONING_EFFORT,
         }
         try:

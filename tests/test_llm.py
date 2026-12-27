@@ -124,6 +124,26 @@ def test_one_call_sends_one_request(base_url, expected_url):
     }
 
 
+def test_generate_accepts_explicit_max_tokens():
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return chat_completion()
+
+    client = LLMClient(base_url=BASE_URL, model=MODEL, transport=httpx2.MockTransport(handler))
+
+    async def scenario() -> str:
+        try:
+            return await client.generate(SYSTEM, USER, max_tokens=128)
+        finally:
+            await client.aclose()
+
+    assert asyncio.run(scenario()) == ANSWER
+    assert len(requests) == 1
+    assert json.loads(requests[0].content)["max_tokens"] == 128
+
+
 def test_answer_is_stripped_text_without_reasoning():
     answer = run_call(
         lambda request: chat_completion("  Ответ по документам.\n", reasoning=True)

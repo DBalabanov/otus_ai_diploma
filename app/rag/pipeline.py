@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from app.config import Retrieval
-from app.generation.client import GenerationError, LLMClient
+from app.generation.client import (
+    GENERATION_TIMEOUT_SECONDS,
+    GenerationError,
+    LLMClient,
+)
 from app.indexing.build import Fragment
 from app.rag.answer import REFUSAL_TEXT, InvalidAnswerError, format_answer
 from app.rag.prompt import (
@@ -42,6 +47,15 @@ PROCESSING_TIMEOUT_SECONDS = (
 GENERATION_ERROR_TEXT = "Не удалось получить ответ модели"
 INVALID_ANSWER_TEXT = "Модель вернула ответ в неверном формате"
 TIMEOUT_TEXT = "Превышено время обработки запроса"
+
+REWRITE_MAX_TOKENS = 128
+REWRITE_TIMEOUT_SECONDS = 15.0
+LOGGER = logging.getLogger("uvicorn.error")
+FALLBACK_LOG_MESSAGE = "Возврат к BM25: %s"
+FALLBACK_REASON_VALIDATION = "отклонение строки валидатором"
+FALLBACK_REASON_GENERATION = "ошибка генерации"
+FALLBACK_REASON_TIME_SKIP = "нехватка времени: пропуск"
+FALLBACK_REASON_TIME_TIMEOUT = "нехватка времени: локальный таймаут"
 
 
 @dataclass
@@ -157,6 +171,21 @@ def prepare_question(
     return finalize_question(text, parsed, found)
 
 
+def rewrite_budget_seconds(remaining_seconds: float) -> float:
+    """Сколько секунд выделить подсказке при заданном остатке общего срока."""
+    return max(
+        0.0,
+        min(
+            REWRITE_TIMEOUT_SECONDS,
+            remaining_seconds - GENERATION_TIMEOUT_SECONDS,
+        ),
+    )
+
+
+def _total_expired(started: float, timeout_seconds: float) -> bool:
+    return time.monotonic() - started >= timeout_seconds
+
+
 async def _prepare_rewrite_question(
     text: str,
     index: Sequence[Fragment],
@@ -181,19 +210,66 @@ async def _prepare_rewrite_question(
     has_terms = bool(token_set(rewrite_question)) or any(
         bool(token_set(query)) for query in queries
     )
-    if has_terms and time.monotonic() - started < timeout_seconds:
-        raw = await llm.generate(REWRITE_SYSTEM_PROMPT, rewrite_question)
-        if time.monotonic() - started >= timeout_seconds:
+    if not has_terms:
+        return finalize_question(text, parsed, found, queries)
+
+    now = time.monotonic()
+    remaining = timeout_seconds - (now - started)
+    if remaining <= 0:
+        return PreparedQuestion(queries, found, None, [])
+    budget = rewrite_budget_seconds(remaining)
+    if budget <= 0:
+        LOGGER.warning(FALLBACK_LOG_MESSAGE, FALLBACK_REASON_TIME_SKIP)
+        return finalize_question(text, parsed, found, queries)
+
+    deadline = now + budget
+    try:
+        async with asyncio.timeout(budget):
+            raw = await llm.generate(
+                REWRITE_SYSTEM_PROMPT,
+                rewrite_question,
+                max_tokens=REWRITE_MAX_TOKENS,
+            )
+    except TimeoutError:
+        if _total_expired(started, timeout_seconds):
             return PreparedQuestion(queries, found, None, [])
-        rewrite = validate_rewrite(raw, queries)
-        if time.monotonic() - started >= timeout_seconds:
+        LOGGER.warning(FALLBACK_LOG_MESSAGE, FALLBACK_REASON_TIME_TIMEOUT)
+        return finalize_question(text, parsed, found, queries)
+    except GenerationError:
+        if _total_expired(started, timeout_seconds):
             return PreparedQuestion(queries, found, None, [])
-        if rewrite is not None:
-            queries = [*queries, rewrite]
-            second_found = search(index, [rewrite], "bm25")
-            found = merge_rrf(found, second_found, index)
+        LOGGER.warning(FALLBACK_LOG_MESSAGE, FALLBACK_REASON_GENERATION)
+        return finalize_question(text, parsed, found, queries)
+
+    now = time.monotonic()
+    if now - started >= timeout_seconds:
+        return PreparedQuestion(queries, found, None, [])
+    if now >= deadline:
+        LOGGER.warning(FALLBACK_LOG_MESSAGE, FALLBACK_REASON_TIME_TIMEOUT)
+        return finalize_question(text, parsed, found, queries)
+
+    rewrite = validate_rewrite(raw, queries)
+    if _total_expired(started, timeout_seconds):
+        return PreparedQuestion(queries, found, None, [])
+    if rewrite is None:
+        LOGGER.warning(FALLBACK_LOG_MESSAGE, FALLBACK_REASON_VALIDATION)
+    else:
+        queries = [*queries, rewrite]
+        second_found = search(index, [rewrite], "bm25")
+        found = merge_rrf(found, second_found, index)
 
     return finalize_question(text, parsed, found, queries)
+
+
+def _timeout_outcome(
+    prepared: PreparedQuestion, generation_started: bool
+) -> AskOutcome:
+    found = (
+        prepared.found
+        if generation_started
+        else _without_context_ids(prepared.found)
+    )
+    return AskOutcome(504, TIMEOUT_TEXT, prepared.queries, found)
 
 
 async def answer_question(
@@ -221,13 +297,8 @@ async def answer_question(
                 )
             else:
                 prepared = prepare_question(text, index, retrieval)
-            if time.monotonic() - started >= timeout_seconds:
-                return AskOutcome(
-                    504,
-                    TIMEOUT_TEXT,
-                    prepared.queries,
-                    _without_context_ids(prepared.found),
-                )
+            if _total_expired(started, timeout_seconds):
+                return _timeout_outcome(prepared, generation_started)
             if prepared.user_message is None:
                 return AskOutcome(
                     200, REFUSAL_TEXT, prepared.queries, prepared.found
@@ -235,23 +306,20 @@ async def answer_question(
             generation_started = True
             raw_answer = await llm.generate(SYSTEM_PROMPT, prepared.user_message)
             body = format_answer(raw_answer, prepared.fragments)
-            if time.monotonic() - started >= timeout_seconds:
-                return AskOutcome(
-                    504, TIMEOUT_TEXT, prepared.queries, prepared.found
-                )
+            if _total_expired(started, timeout_seconds):
+                return _timeout_outcome(prepared, generation_started)
             return AskOutcome(200, body, prepared.queries, prepared.found)
     except TimeoutError:
-        found = (
-            prepared.found
-            if generation_started
-            else _without_context_ids(prepared.found)
-        )
-        return AskOutcome(504, TIMEOUT_TEXT, prepared.queries, found)
+        return _timeout_outcome(prepared, generation_started)
     except GenerationError:
+        if _total_expired(started, timeout_seconds):
+            return _timeout_outcome(prepared, generation_started)
         return AskOutcome(
             502, GENERATION_ERROR_TEXT, prepared.queries, prepared.found
         )
     except InvalidAnswerError:
+        if _total_expired(started, timeout_seconds):
+            return _timeout_outcome(prepared, generation_started)
         return AskOutcome(
             502, INVALID_ANSWER_TEXT, prepared.queries, prepared.found
         )
